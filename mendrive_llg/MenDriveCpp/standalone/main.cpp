@@ -152,6 +152,8 @@ static const ParamDef PARAMS[] = {
     // --- RAMP/SYNC (README §13.1--13.2): по умолчанию -- прежнее поведение бит-в-бит
     {"ramp_shape",      "linear",   2, "linear: разгон t/(ramp_periods*T) (как раньше) | cos2: (1-cos(pi t/(ramp_periods*T)))/2 -- гладкое включение"},
     {"period_sync",     "0",        2, "1 = dt = T/ceil(T/(dt_frac*dx)): целое число шагов на период -> нет стробоскопического алиасинга 2*omega0 (README §13.1)"},
+    // --- FIX-HC: решатель неявного шага Preisach (README §14); по умолчанию -- прежний бит-в-бит
+    {"preisach_solver", "cpp",      2, "Preisach (1D): cpp = прежний (демпф. секущая, n_newton итераций; невязка -> P_num) | exact = точный корень, частичное переключение реле на пороге (P_num = 0)"},
     // --- USERFORCE: сила по объёмной формуле пользователя (32.1*), вариант Б (README §13.4); на динамику не влияет
     {"user_force",      "0",        2, "1 = F_user_* (32.1*, вариант Б) и баланс Минковского по областям (F_M_*, R_M) в periods.csv и summary.txt"},
     {"user_force_jm_sign","1",      2, "знак члена -(1/c) j_m x D: 1 = «−» (дуальная сила Лоренца, по умолчанию) | -1 = «+» (как в (18.2))"},
@@ -314,6 +316,7 @@ static std::unique_ptr<MenDriveSim> make_sim(const Config& c, int threads, doubl
     mo.src_pulse_edge = c.d("src_pulse_edge");
     // RAMP/SYNC
     mo.ramp_shape = ramp_code(c);
+    mo.preisach_solver = code_of(c.s("preisach_solver"), {{"cpp", 0}, {"exact", 1}}, "preisach_solver");   // FIX-HC
     if (c.i("period_sync") != 0 && omega_sync > 0) mo.dt_override = synced_dt(c, omega_sync);
     return std::unique_ptr<MenDriveSim>(new MenDriveSim(
         (int)c.i("N"), c.d("a"), c.d("h_l"), c.d("h_r"), c.d("dt_frac"),
@@ -387,6 +390,13 @@ static long long nanargmax(const std::vector<double>& v) {   // первый м�
 
 // int(n_periods*T/dt) как в mendrive_ctypes.py
 static int64_t n_steps_for(double n_periods, double T, double dt) { return (int64_t)(n_periods * T / dt); }
+// FIX-HC: при period_sync=1 (dt = T/spp) произведение n_periods*T/dt в double бывает n*spp - 1e-12 -> усечение теряло
+// шаг (N=80, dt_frac=0.1: 734 из 3000 целых n, в т.ч. record_from_period=15): последний период не закрывался, блоки
+// сдвигались на шаг. С допуском 1e-9 число шагов = n*spp точно; без period_sync -- прежняя формула (бит-в-бит).
+static int64_t n_steps_sync(const Config& c, double n_periods, double T, double dt) {
+    if (c.i("period_sync") != 0) return (int64_t)std::floor(n_periods * T / dt + 1e-9);
+    return n_steps_for(n_periods, T, dt);
+}
 
 struct ProbeVals { double Hn, Mx, My, Mz, HzJA, MzJA; };
 // Значения пробы -- в точности как пишет mendrive_run().
@@ -530,8 +540,8 @@ struct RunState {
 
 static void plan_run(const Config& c, double omega, double dt, RunState& R) {
     R.omega = omega; R.dt = dt; R.T = 2 * M_PI / omega;
-    R.nsteps = n_steps_for(c.d("n_periods_total"), R.T, dt);
-    R.record_start = n_steps_for(c.d("record_from_period"), R.T, dt);
+    R.nsteps = n_steps_sync(c, c.d("n_periods_total"), R.T, dt);            // FIX-HC
+    R.record_start = n_steps_sync(c, c.d("record_from_period"), R.T, dt);   // FIX-HC
     R.n_rec = std::max<int64_t>(0, R.nsteps - R.record_start);
     R.spp = std::max<int64_t>(1, (int64_t)std::nearbyint(R.T / dt));      // = round(T/dt)
     const int64_t n_periods = std::max<int64_t>(1, R.n_rec / R.spp);

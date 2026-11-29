@@ -8,6 +8,7 @@
 #   make test-fields-> только новые моды (MODE) и экспорт полей (FIELDS): tests/test_fields_linear.py
 #   make test-gap   -> GAP/WAVE/PULSE: тождество импульса в зазоре, формы сигнала (tests/test_gap_identity.py)
 #   make test-uf    -> USERFORCE/SYNC/FIT: сила (32.1*), баланс Минковского, алиасинг, фит (tests/test_user_force.py)
+#   make test-hc    -> FIX-HC: numpy-эталон Preisach и preisach_solver=exact (tests/test_hyst_check.py, README §14)
 #   make smoke      -> smoke-тест Preisach2D, замер памяти, проверка --resume
 #   make plot       -> прогон с экспортом полей + графики (CFG=..., OUT=..., ARGS="key=val ...")
 #   make plot-linear-> линейный эталон TE + сравнение с точным решением
@@ -38,7 +39,7 @@ else
   OMPLIBS   = -fopenmp
 endif
 
-.PHONY: all omp lib reflib test test-fields test-gap test-uf smoke plot plot-linear clean
+.PHONY: all omp lib reflib test test-fields test-gap test-uf test-hc smoke plot plot-linear clean
 
 all: mendrive
 
@@ -61,6 +62,11 @@ test: mendrive lib reflib
 	python3 tests/test_fields_linear.py
 	python3 tests/test_gap_identity.py
 	python3 tests/test_user_force.py
+	python3 tests/test_hyst_check.py
+
+# FIX-HC: проверка гистерезиса (README §14): порт Preisach в numpy, решатель exact, число шагов при period_sync
+test-hc: mendrive
+	python3 tests/test_hyst_check.py
 
 # USERFORCE/SYNC/FIT: сила по (32.1*), баланс Минковского по областям, алиасинг 2*omega0 и фит (README §13)
 test-uf: mendrive

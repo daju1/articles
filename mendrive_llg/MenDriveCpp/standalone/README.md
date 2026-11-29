@@ -1034,3 +1034,51 @@ $$F^M_L=-T^Y_{i_L}-\frac{dG_L}{dt},\qquad F^M_R=+T^Y_{i_R}-\frac{dG_R}{dt}\ \Rig
 * `user_force` на динамику не влияет: только чтение полей и $M$.
 * Состояние накопителей — блок `UFRC` после `GAPD` в `checkpoint.bin`. Из чекпойнта без блока текущие период и окно выводятся как NaN. `user_force` между запуском и `--resume` не менять.
 * `fdtd1d_ref.py`: добавлены `ramp_shape`, `dt_override`, атрибуты `Ey_prev`, `Ez_prev`, `eps_A`, `mu_yB`, `mu_zB`, а также `UserForceRef`, `run_user_force`, `yee_spectrum`. `linear1d.py`: `cavity_modes`. Прежний API тот же.
+
+
+## 14. Проверка гистерезиса: numpy-порт Preisach, решатель `exact`, `hyst_compare.sh` (`// FIX-HC:`)
+
+Подробности, таблицы и выводы — в `REPORT_hysteresis_check_2026-11-29.md`, проверки — в `check_hysteresis_2026-11-29.ipynb`.
+Копии файлов до изменений — `backup_before_hyst_check/`.
+
+### 14.1. numpy-эталон нелинейной части
+
+* `preisach_ref.py` — Preisach 1D и связка с FDTD (TE, `jm_z_right`), наследник `fdtd1d_ref.FDTD1D`.
+  * Перенесены `std::mt19937` и `std::normal_distribution<double>` (libstdc++ и libc++ дают **разные** пороги при одном seed).
+  * Векторный неявный шаг бит-в-бит совпадает с прямой копией C++ (`PreisachNaive`).
+  * Повторяет регрессию `make test` Preisach_magnetic до $10^{-12}$ (`dTxx` — до $8\cdot10^{-10}$), а длинные прогоны `log.txt` и `log_2.txt` — до $10^{-5}$.
+* `hyst_run.py` — продолжаемые прогоны (`.npz`) со всеми диагностиками §12–13 по периодам:
+  * баланс, $D_T$, $G_{gap}$;
+  * $F_{user,*}$ при $s=\pm1$, $F^M$, $R_M$;
+  * первые гармоники $H$, $M$, $\bar D$ в феррите.
+* `hyst_analysis.py` — сводка: окно, ошибки, $D_{const}$, эквивалентный Linear $\big(\mu_{eff}=1+4\pi\langle\mathrm{Re}\,\chi\rangle_{|H_1|^2}$, $\sigma_m$ подбирается на тот же $P_{diss}\big)$, разбиение $\int\langle f_{dyn}\rangle$ на $\chi'$ и $\chi''$.
+
+### 14.2. Найдено и исправлено
+
+1. **Неявный шаг Preisach (`cpp`) энергетически несогласован.** Корень $F(H)$ лежит на скачке дискретного реле, демпфированная секущая его не находит, и $4\pi\Delta M$ остаётся в невязке. Гистерезисные потери оплачивает численный источник: $P_{num}/P_{H\dot M}=0.95$–$0.98$ при amp=5 и $0.16$–$0.51$ при amp=30 ($n_{newton}=20$, $N=80$–$160$).
+   * Новый параметр `preisach_solver = cpp | exact` (kind 2; умолчание `cpp` — бит-в-бит).
+   * `exact` ищет точный корень монотонной $F(H)$ проходом по реле (по $\alpha$ / $\beta$) с частичным переключением реле на пороге. Тогда $F_{res}=0$ и $P_{num}=0$.
+   * Начальное состояние: реле с $\alpha\le0$ включены. Дробное состояние хранится в `double` (8 байт на реле), чекпойнт поддерживается.
+2. **`period_sync=1`: усечение $(\text{int})(nT/\Delta t)$ теряло шаг.** Пример: $N=80$, `dt_frac`=0.1 — 734 из 3000 целых $n$, в том числе `record_from_period=15`. Теперь `n_steps_sync` с допуском $10^{-9}$ (только при `period_sync=1`); в `fdtd1d_ref.py` то же через `n_steps`/`dt_synced`.
+3. **Секущая $dM/dH$:** защита от деления на 0 при $H'-H=-10^{-15}$.
+
+### 14.3. Результат (numpy, `exact`, $N=160$)
+
+| | amp=5 | amp=30 |
+|---|---|---|
+| доля гистерезиса | 0.22 % | 16.2 % |
+| $D_{const}$ | $1.2\cdot10^{-10}$ | $1.3\cdot10^{-9}\pm3\cdot10^{-9}$ |
+| $F_{user,sum}/P_{src}$, $s=+1$ | $-3.92\cdot10^{-3}$ | $-0.128$ |
+| то же, эквивалентный Linear | $-2.78\cdot10^{-3}$ | $-0.162$ |
+
+$F_{user,sum}=F_{user,dyn}$ (а $F^M_{sum}\to0$ точно), то есть это $\Sigma^{(Б)}$ формулы (32.1\*). Разность с эквивалентным Linear меняет знак между amp=5 и amp=30 и по знаку совпадает с $\chi''$-частью $f_{dyn}$.
+Это сила на потерную часть тока намагниченности, а не «тяга от гистерезиса» (критерий §13.6 не выполнен). Числа `cpp` при amp=30, $N=160$ искажены численным источником (9 % $P_{src}$).
+
+### 14.4. Команды
+
+```bash
+./docker/run.sh make && ./docker/run.sh make test-hc           # tests/test_hyst_check.py (+ ./mendrive preisach_solver=exact против numpy)
+./docker/run.sh env NS=80 bash hyst_compare.sh                 # amp=5,30 x cpp,exact x s=+-1 + экв. Linear; таблица out/hyst_compare/hyst_compare_table.txt
+./docker/run.sh bash hyst_compare.sh                           # N=80 и 160
+python3 hyst_run.py prX_A30_N80 N=80 amp=30 solver=exact n_periods=170 budget=250 && python3 hyst_analysis.py tmp_hyst/prX_A30_N80.npz
+```

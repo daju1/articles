@@ -21,6 +21,10 @@
 //   // SYNC: -- явный шаг по времени dt_override (period_sync=1: целое число шагов на период, README §13.1);
 //   // USERFORCE: -- сила по формуле пользователя (32.1*), вариант Б, и точный дискретный баланс Минковского
 //                по областям (uf_pre/uf_post, README §13.4); на динамику не влияет.
+//   // FIX-HC: -- проверка гистерезиса 2026-11-29 (REPORT_hysteresis_check_2026-11-29.md, README §14):
+//                энергосогласованный неявный шаг Preisach (preisach_solver=exact: частичное переключение реле
+//                на пороге, невязка F_res = 0) и защита от деления на 0 в секущей dM/dH. По умолчанию
+//                (preisach_solver=cpp) арифметика прежняя бит-в-бит.
 //
 // Этот файл можно:
 //   (а) включить в main.cpp (#include "mendrive_core.cpp") -- автономная программа;
@@ -127,6 +131,9 @@ struct ModeOptions {
     // RAMP/SYNC (README §13.2): по умолчанию -- прежнее поведение бит-в-бит
     int ramp_shape = 0;               // 0: линейный разгон t/(ramp_periods T); 1: cos^2-разгон S(x) = (1 - cos(pi x))/2
     long double dt_override = 0.0;    // > 0: шаг по времени задан явно (period_sync=1: dt = T/spp, T/dt -- целое)
+    // FIX-HC: решатель неявного шага Preisach (1D): 0 = прежний (демпф. секущая, n_newton итераций, реле целиком);
+    //         1 = exact (точный корень монотонной F(H), частичное переключение реле на пороге, README §14)
+    int preisach_solver = 0;
 };
 
 // FIX: алгоритм хранения состояния Preisach2D.
@@ -413,7 +420,16 @@ struct PreisachEngine {
             wsum += 1.0;
         }
         for (auto& w : weight_k) w *= (Ms / wsum);
+        // FIX-HC: порядки реле по alpha (возр.) и beta (убыв.) -- только для preisach_solver=exact
+        ordA.resize(n_hyst); ordB.resize(n_hyst);
+        for (int k = 0; k < n_hyst; ++k) { ordA[k] = k; ordB[k] = k; }
+        std::stable_sort(ordA.begin(), ordA.end(), [&](int x, int y) { return alpha_k[x] < alpha_k[y]; });
+        std::stable_sort(ordB.begin(), ordB.end(), [&](int x, int y) { return beta_k[x] > beta_k[y]; });
+        alA.resize(n_hyst); beB.resize(n_hyst);
+        for (int p = 0; p < n_hyst; ++p) { alA[p] = alpha_k[ordA[p]]; beB[p] = beta_k[ordB[p]]; }
     }
+    std::vector<int> ordA, ordB;          // FIX-HC
+    std::vector<long double> alA, beB;    // FIX-HC: alpha по возрастанию, beta по убыванию
 
     // Квазистатическое (rate-independent) переключение реле по направлению
     // движения поля H_old->H_new; state[k] -- текущий выход гистерона (+-1).
@@ -457,7 +473,9 @@ struct PreisachEngine {
         for (int it = 0; it < n_iter; ++it) {
             M_new = trial_M(state, H_old, H_new);   // PERF: вместо копии trial
             long double F = H_new - H_old + 4*M_PI*(M_new - M_old) + leak_coef*H_new + rhs_extra;
-            long double dM_dH = (M_new - M_old) / (H_new - H_old + 1e-15);
+            // FIX-HC: при H_new - H_old == -1e-15 знаменатель секущей = 0 -> inf/NaN и blow-up; в остальных случаях -- как было
+            const long double dH_sec = H_new - H_old + 1e-15;
+            long double dM_dH = (dH_sec != 0) ? (M_new - M_old) / dH_sec : 0.0L;
             long double denom = 1.0 + 4*M_PI*dM_dH + leak_coef;
             long double damping = 0.5;  // коэффициент демпфирования
             long double delta = F / denom;
@@ -467,6 +485,71 @@ struct PreisachEngine {
         }
         step(state, H_old, H_new, M_new); // фиксируем состояния реле только после сходимости
         H_new_out = H_new; M_new_out = M_new;
+    }
+
+    // FIX-HC: согласованное начальное состояние для exact (реле с alpha <= 0 включены, как прежний 1-й шаг при H = 0)
+    void init_exact(double* s) const {
+        for (int k = 0; k < n_hyst; ++k) s[k] = (alpha_k[k] <= 0) ? 1.0 : -1.0;
+    }
+    long double M_of(const double* s) const {
+        long double M = 0.0;
+        for (int k = 0; k < n_hyst; ++k) M += weight_k[k] * (long double)s[k];
+        return M;
+    }
+    // FIX-HC: энергосогласованный неявный шаг (preisach_solver=exact; numpy-копия -- preisach_ref.PreisachFast.
+    // implicit_step_exact). Решается F(H) = (1 + leak) H - b + 4 pi (M(H) - M_old) = 0, b = H_old - rhs_extra,
+    // где M(H) -- правило реле с направлением sign(H - H_old). F монотонна (M(H) не убывает), поэтому корень
+    // ищется последовательным проходом по реле в порядке alpha (подъём) / beta (спад). Если корень попадает на
+    // скачок M (реле на пороге), это реле переключается ЧАСТИЧНО: s in (-1, 1), так что F = 0 точно; тогда
+    // невязка F_res = 0 (до округления) и мощность «численного источника» P_num исчезает. При n_hyst -> inf
+    // это та же модель Прейзаха. Инвариант состояния: реле с alpha < H включены, с beta > H выключены.
+    // Веса одинаковы (Ms/n_hyst) -> 8 pi w -- константа.
+    void implicit_step_exact(double* s, long double H_old, long double M_old, long double rhs_extra,
+                             long double leak_coef, long double& H_new_out, long double& M_new_out) const {
+        const long double a1 = 1.0L + leak_coef, b = H_old - rhs_extra;
+        const long double c8 = 8 * M_PI * weight_k[0];
+        long double H = b / a1, acc = 0.0L;
+        if (H >= H_old) {   // подъём: реле с alpha <= H включаются
+            int p = (int)(std::lower_bound(alA.begin(), alA.end(), H_old) - alA.begin());
+            for (; p < n_hyst; ++p) {
+                const int k = ordA[p];
+                const long double al = alpha_k[k];
+                if (al > H) break;
+                const long double d = 0.5L * (1.0L - (long double)s[k]);   // доля «выключенного» реле
+                if (!(d > 0)) continue;
+                const long double Fm = a1 * al - b + c8 * acc;              // <= 0
+                const long double Fp = Fm + c8 * d;
+                if (Fp >= 0) {                                              // корень на скачке: частично
+                    const long double f = -Fm / (c8 * d);
+                    s[k] = (double)((long double)s[k] + f * (1.0L - (long double)s[k]));
+                    H = al;
+                    break;
+                }
+                acc += d; s[k] = 1.0; H = (b - c8 * acc) / a1;
+            }
+        } else {            // спад: реле с beta >= H выключаются
+            int p = (int)(std::lower_bound(beB.begin(), beB.end(), H_old,
+                                           [](long double x, long double v) { return x > v; }) - beB.begin());
+            for (; p < n_hyst; ++p) {
+                const int k = ordB[p];
+                const long double be = beta_k[k];
+                if (be < H) break;
+                const long double u = 0.5L * (1.0L + (long double)s[k]);   // доля «включённого» реле
+                if (!(u > 0)) continue;
+                const long double Fm = a1 * be - b - c8 * acc;              // >= 0
+                const long double Fp = Fm - c8 * u;
+                if (Fp <= 0) {
+                    const long double f = Fm / (c8 * u);
+                    s[k] = (double)((long double)s[k] - f * (1.0L + (long double)s[k]));
+                    H = be;
+                    break;
+                }
+                acc += u; s[k] = -1.0; H = (b + c8 * acc) / a1;
+            }
+        }
+        H_new_out = H;
+        M_new_out = M_of(s);
+        (void)M_old;
     }
 };
 
@@ -745,6 +828,7 @@ struct MenDriveSim {
     std::vector<std::vector<int32_t>> pr2d_rows;        // FIX: Preisach2D, PR2D_ROWS (K_i на строку)
     int pr2d_algo;
     std::vector<long double> pr_M;                      // Preisach (намагниченность)
+    std::vector<std::vector<double>> pr_sx;             // FIX-HC: Preisach, preisach_solver=exact (дробные состояния реле)
     long double sigma_m_leak_pr;                        // Preisach (утечка энергии в стенку)
     long double p_mag_dynamics;  // диагностика: H*dM/dt за последний шаг (энергия к намагниченности)
     long double p_num_residual;  // DIAG: мощность «численного источника» из невязки неявного шага
@@ -1155,6 +1239,11 @@ struct MenDriveSim {
         else if (ferrite_model == Preisach) {
             pr_state.assign(n_fer, std::vector<int8_t>(pr->n_hyst, -1));
             pr_M.assign(n_fer, -pr->Ms);
+            if (mo.preisach_solver == 1) {   // FIX-HC: exact -- дробное состояние, согласованное начальное (alpha <= 0 -> +1)
+                pr_state.clear();
+                pr_sx.assign(n_fer, std::vector<double>(pr->n_hyst, -1.0));
+                for (int fi = 0; fi < n_fer; ++fi) { pr->init_exact(pr_sx[fi].data()); pr_M[fi] = pr->M_of(pr_sx[fi].data()); }
+            }
         }
         else if (ferrite_model == Preisach2D) {
             // FIX: было pr_state.assign(n_fer, std::vector<int8_t>(n_pairs, -1)) --
@@ -1169,7 +1258,7 @@ struct MenDriveSim {
 
     // Память под состояние ферритовой модели (байт) -- для печати оценки.
     double state_bytes() const {
-        if (ferrite_model == Preisach) return (double)n_fer * pr->n_hyst;
+        if (ferrite_model == Preisach) return (double)n_fer * pr->n_hyst * (mo.preisach_solver == 1 ? 8.0 : 1.0);   // FIX-HC
         if (ferrite_model == Preisach2D) {
             if (pr2d_algo == PR2D_BITS) return (double)n_fer * 8.0 * PreisachEngine2D::bit_words(pr2d->n_pairs);
             return (double)n_fer * 4.0 * pr2d->n_grid;
@@ -1328,7 +1417,9 @@ struct MenDriveSim {
                 int i = fer_cells[fi];
                 long double rhs_extra = dt*rotE_z[i] + dt*4*M_PI*j_m_z_B[i];
                 long double Hz_f, M_new;
-                if (ferrite_model == Preisach)
+                if (ferrite_model == Preisach && mo.preisach_solver == 1)   // FIX-HC: энергосогласованный шаг
+                    pr->implicit_step_exact(pr_sx[fi].data(), Hz[i], pr_M[fi], rhs_extra, leak_coef, Hz_f, M_new);
+                else if (ferrite_model == Preisach)
                     pr->implicit_step(pr_state[fi].data(), Hz[i], pr_M[fi], rhs_extra, leak_coef, n_newton, Hz_f, M_new);
                 else if (pr2d_algo == PR2D_BITS)
                     pr2d->implicit_step(pr2d_bits[fi].data(), Hz[i], pr_M[fi], rhs_extra, leak_coef, n_newton, Hz_f, M_new);
@@ -1570,7 +1661,8 @@ struct MenDriveSim {
             ok = ck_write_vec(f, hyb_M_irr) && ck_write_vec(f, hyb_M_field) && ck_write_vec(f, hyb_M) && ck_write_vec(f, last_HzJA);
         else if (ferrite_model == Preisach) {
             ok = ck_write_vec(f, pr_M);
-            for (int fi = 0; ok && fi < n_fer; ++fi) ok = ck_write_vec(f, pr_state[fi]);
+            for (int fi = 0; ok && fi < n_fer; ++fi)
+                ok = (mo.preisach_solver == 1) ? ck_write_vec(f, pr_sx[fi]) : ck_write_vec(f, pr_state[fi]);   // FIX-HC
         } else if (ferrite_model == Preisach2D) {
             ok = ck_write_vec(f, pr_M);
             for (int fi = 0; ok && fi < n_fer; ++fi)
@@ -1593,7 +1685,8 @@ struct MenDriveSim {
             ok = ck_read_vec(f, hyb_M_irr) && ck_read_vec(f, hyb_M_field) && ck_read_vec(f, hyb_M) && ck_read_vec(f, last_HzJA);
         else if (ferrite_model == Preisach) {
             ok = ck_read_vec(f, pr_M);
-            for (int fi = 0; ok && fi < n_fer; ++fi) ok = ck_read_vec(f, pr_state[fi]);
+            for (int fi = 0; ok && fi < n_fer; ++fi)
+                ok = (mo.preisach_solver == 1) ? ck_read_vec(f, pr_sx[fi]) : ck_read_vec(f, pr_state[fi]);   // FIX-HC
         } else if (ferrite_model == Preisach2D) {
             ok = ck_read_vec(f, pr_M);
             for (int fi = 0; ok && fi < n_fer; ++fi)

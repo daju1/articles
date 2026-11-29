@@ -6,7 +6,8 @@ fdtd1d_ref.py -- построчная numpy-копия ЛИНЕЙНОЙ част
 
 Поддерживаются: все excitation_mode (legacy и новые), polarization TE/TM/both, феррит 'Linear'
 (mu_yy_lin, mu_zz_lin, sigma_m_leak) и 'none'-подобный (mu=1), eps_left/eps_ferrite, src_k_phase, src_sigma_fix.
-Нелинейные модели (JA/LLG/Preisach) здесь НЕ эмулируются (для них есть tests/compare_ctypes.py).
+Нелинейные модели (JA/LLG/Preisach) здесь НЕ эмулируются (для них есть tests/compare_ctypes.py); Preisach 1D --
+в preisach_ref.py (наследник FDTD1D, README §14).
 """
 import math
 
@@ -24,6 +25,7 @@ class FDTD1D:
         self.ramp_shape = ramp_shape   # RAMP: 'linear' (как раньше) | 'cos2' (гладкое включение sin^2)
         x_min, x_max = -(a + h_l), (a + h_r)
         self.dx = (x_max - x_min) / N; self.dt = dt_frac * self.dx
+        self.dt_synced = dt_override > 0   # FIX-HC: число шагов n*spp без усечения (как n_steps_sync в main.cpp)
         if dt_override > 0:            # SYNC: dt = T/spp (period_sync=1 в main.cpp)
             self.dt = dt_override
         dx, dt = self.dx, self.dt
@@ -249,6 +251,12 @@ def pulse_envelope(t, T, on, off, cycles, edge=1.0):
 # Старый Txx_at берёт ((H_{i-1/2}^{n+3/2} + H_{i+1/2}^{n+3/2})/2)^2: другой момент времени (+dt) и
 # среднее арифметическое вместо произведения: разность -(H_{i+1/2} - H_{i-1/2})^2/(32 pi) = O(dx^2).
 # ============================================================================
+def n_steps(sim, n_periods, T):
+    """FIX-HC: int(n*T/dt), а при period_sync (dt_override) -- floor(n*T/dt + 1e-9): без потери шага из-за округления."""
+    x = n_periods * T / sim.dt
+    return int(math.floor(x + 1e-9)) if getattr(sim, 'dt_synced', False) else int(x)
+
+
 def gap_nodes(sim):
     """Узлы (iL_A, iR_A) -- ближайшие к -a, +a (как в C++), и (iL, iR) после сдвига внутрь до вакуума."""
     a, xA, N = sim.a, sim.xA, sim.N
@@ -290,7 +298,7 @@ def run_gap(sim, omega0, n_periods_total, record_from_period, amp=1.0, ramp_peri
     """Повтор цикла main.cpp: по периодам (с record_from_period) D_T, D_g, R, R_rel, dTxx (старый),
     по циклам PULSE (если cycle_steps > 0) impulse, impulse_old, dG. gap = (iL_A, iR_A, iL, iR)."""
     T = 2 * math.pi / omega0; dt = sim.dt
-    nsteps = int(n_periods_total * T / dt); rs = int(record_from_period * T / dt)
+    nsteps = n_steps(sim, n_periods_total, T); rs = n_steps(sim, record_from_period, T)   # FIX-HC
     spp = max(1, int(round(T / dt)))
     iLA, iRA, iL, iR = gap if gap is not None else gap_nodes(sim)
     per = dict(D_T=[], D_g=[], R=[], R_rel=[], dTxx=[], G=[])
@@ -467,7 +475,7 @@ UF_COLS = ['F_user_left', 'F_user_ferrite', 'F_user_right', 'F_user_sum', 'F_use
 def run_user_force(sim, omega0, n_periods_total, record_from_period, amp=1.0, ramp_periods=2.0, **kw):
     """Повтор цикла main.cpp при user_force=1: по периодам (с record_from_period) средние столбцов UF_COLS."""
     T = 2 * math.pi / omega0; dt = sim.dt
-    nsteps = int(n_periods_total * T / dt); rs = int(record_from_period * T / dt)
+    nsteps = n_steps(sim, n_periods_total, T); rs = n_steps(sim, record_from_period, T)   # FIX-HC
     spp = max(1, int(round(T / dt)))
     uf = UserForceRef(sim, **kw)
     per = {k: [] for k in UF_COLS}

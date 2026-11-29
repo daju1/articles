@@ -17,6 +17,10 @@
 //   // PULSE:-- режим накачка -> затухание (src_on_periods, src_off_periods, src_cycles).
 //                При src_waveform=sine, src_time_reverse=0, src_cycles=0 (по умолчанию) источник
 //                считается прежней формулой amp*ramp*sin(w t) -- бит-в-бит.
+//   // RAMP: -- форма разгона (ramp_shape: linear | cos2); по умолчанию linear -- бит-в-бит;
+//   // SYNC: -- явный шаг по времени dt_override (period_sync=1: целое число шагов на период, README §13.1);
+//   // USERFORCE: -- сила по формуле пользователя (32.1*), вариант Б, и точный дискретный баланс Минковского
+//                по областям (uf_pre/uf_post, README §13.4); на динамику не влияет.
 //
 // Этот файл можно:
 //   (а) включить в main.cpp (#include "mendrive_core.cpp") -- автономная программа;
@@ -120,6 +124,9 @@ struct ModeOptions {
     long double src_on_periods = 0.0, src_off_periods = 0.0;
     long double src_pulse_edge = 1.0; // длительность гладкого фронта огибающей, периодов
     int src_cycles = 0;               // 0 = режим выключен (огибающая = прежний ramp)
+    // RAMP/SYNC (README §13.2): по умолчанию -- прежнее поведение бит-в-бит
+    int ramp_shape = 0;               // 0: линейный разгон t/(ramp_periods T); 1: cos^2-разгон S(x) = (1 - cos(pi x))/2
+    long double dt_override = 0.0;    // > 0: шаг по времени задан явно (period_sync=1: dt = T/spp, T/dt -- целое)
 };
 
 // FIX: алгоритм хранения состояния Preisach2D.
@@ -695,6 +702,16 @@ static inline long double extra_momentum_x(const GapPointFields& q, int tensor_c
     return 0.0;
 }
 
+// USERFORCE: вклады в силу за один шаг по одной области (README §13.4). Все величины -- на единицу площади,
+// c = 1, знак: проекция на +x. je -- (1/c) j_e x B; jm -- -(1/c) j_m x D (знак Минковского/«−»);
+// fe, fm -- дискретные -E^2 grad(eps)/8pi и -H^2 grad(mu)/8pi (грани и, для нелинейного M, секущая mu в объёме);
+// dyn -- f_dyn = (1/c) dP/dt x B - (1/c) dM/dt x D; pec -- давление на идеальный проводник на краю области;
+// jump -- -[Pi_xx] на грани x = -a или x = +a для выбранной формы тензора (user_force_jump_tensor).
+struct UFSide {
+    long double je = 0, jm = 0, fe = 0, fm = 0, dyn = 0, pec = 0, jump = 0;
+};
+enum { UFJ_EH = 0, UFJ_M = 1, UFJ_EB = 2 };
+
 struct MenDriveSim {
     int N;
     long double a, h_l, h_r, dx, dt;
@@ -788,6 +805,9 @@ struct MenDriveSim {
 
         long double x_min = -(a + h_l), x_max = (a + h_r);
         dx = (x_max - x_min) / N; dt = dt_frac * dx;
+        // SYNC: явный шаг по времени (period_sync=1 в main.cpp: dt = T/spp <= dt_frac*dx, устойчивость не хуже)
+        if (mo.dt_override > 0) dt = mo.dt_override;
+        if (mo.ramp_shape != 0 && mo.ramp_shape != 1) throw std::invalid_argument("неизвестный ramp_shape");
 
         xA.resize(N+1); xB.resize(N);
         leftA.resize(N+1); rightA.resize(N+1); leftB.resize(N); rightB.resize(N);
@@ -1179,6 +1199,9 @@ struct MenDriveSim {
 
     long double step_once(long double omega0, long double amp, long double ramp_periods, long double T) {
         long double ramp = std::min((long double)1.0, t / (ramp_periods * T));
+        // RAMP: гладкое включение cos^2 (ramp_shape=1): S(t/(K T)) = (1 - cos(pi t/(K T)))/2, S' = 0 на концах;
+        // по умолчанию (ramp_shape=0) -- прежний линейный разгон бит-в-бит.
+        if (mo.ramp_shape == 1) ramp = smooth_step(t / (ramp_periods * T));
         // WAVE/PULSE: по умолчанию (wf_custom = false) -- прежняя формула (бит-в-бит). В импульсном
         // режиме огибающая pulse_envelope заменяет ramp (ramp_periods не используется).
         if (wf_custom && mo.src_cycles > 0) ramp = pulse_envelope(t, T);
@@ -1406,6 +1429,113 @@ struct MenDriveSim {
             else if (ferrite_model == Linear) Mz[i] = (mu_zz_B[i] - 1) * Hz[i] / (4*M_PI);
             if (ferrite_model != LLG && ferrite_model != Hybrid) My[i] = (mu_yy_B[i] - 1) * Hy[i] / (4*M_PI);
         }
+    }
+
+    // ------------------------------------------------------------------------
+    // USERFORCE: сила по объёмной формуле пользователя (32.1*), вариант Б, и точный дискретный баланс
+    // импульса Минковского на сетке Йи (README §13.4; numpy-копия -- fdtd1d_ref.UserForceRef).
+    // Дискретный импульс поля (TE; для TM -- со знаком минус на (Ez, Hy, My)):
+    //   G^n = dx/(4 pi) sum_k B_k^{n+1/2} (D_k^n + D_{k+1}^n)/2,  D = eps E,  B = H + 4 pi M.
+    // Схема даёт ТОЧНО (алгебраически, до округления) G^{n+1} - G^n = -dt * F^M, где F^M -- сумма вкладов
+    // UFSide.je + jm + fe + fm + pec по ячейкам (с J и K, взятыми из дискретных законов Ампера и Фарадея:
+    // J = sigma_e E + сторонний ток, K = sigma_m H + сторонний ток + невязка неявного шага). По областям
+    // (левое тело -- H-ячейки [0, gap_iL), правое -- [gap_iR, N)):
+    //   F^M_L = -T^Y(gap_iL) - dG_L/dt,   F^M_R = +T^Y(gap_iR) - dG_R/dt   (T^Y -- gap_flux).
+    // Плотность пользователя (вариант Б) = F^M + f_dyn (знак при j_m x D задаётся в main.cpp).
+    // Моменты времени: E^n = *_new (после swap), E^{n+1} = Ey/Ez, H^{n+1/2} = H*_new, H^{n+3/2} = Hy/Hz;
+    // M^{n+1/2} -- uf_pre() до шага, M^{n+3/2} -- uf_post() после шага. На динамику не влияет.
+    // ------------------------------------------------------------------------
+    std::vector<long double> uf_Mx, uf_My0, uf_Mz0, uf_My1, uf_Mz1;
+    int uf_fL = -1, uf_fR = -1;      // E-узлы граней x = -a (за последней ячейкой левой стенки) и x = +a
+    int uf_jump_tensor = UFJ_EH;
+    void uf_setup(int jump_tensor) {
+        uf_jump_tensor = jump_tensor;
+        uf_fL = (n_left > 0) ? n_left : -1;
+        uf_fR = (n_fer > 0) ? fer_cells[0] : -1;
+        if (uf_fR >= N) uf_fR = -1;
+        uf_Mx.assign(N, 0.0); uf_My0.assign(N, 0.0); uf_Mz0.assign(N, 0.0);
+        uf_My1.assign(N, 0.0); uf_Mz1.assign(N, 0.0);
+    }
+    // G_L, G_gap, G_R по текущему состоянию (E -- узлы A, H, M -- ячейки B одного момента схемы)
+    void uf_momentum(const std::vector<long double>& My, const std::vector<long double>& Mz,
+                     long double& GL, long double& Gg, long double& GR) const {
+        const long double fp = 4 * M_PI;
+        long double gl = 0, gg = 0, gr = 0;
+        for (int k = 0; k < N; ++k) {
+            long double g = 0;
+            if (upd_TE) g += (Hz[k] + fp * Mz[k]) * 0.5L * (eps_A[k] * Ey[k] + eps_A[k+1] * Ey[k+1]);
+            if (upd_TM) g -= (Hy[k] + fp * My[k]) * 0.5L * (eps_A[k] * Ez[k] + eps_A[k+1] * Ez[k+1]);
+            if (k < gap_iL) gl += g; else if (k < gap_iR) gg += g; else gr += g;
+        }
+        const long double sc = dx / fp;
+        GL = gl * sc; Gg = gg * sc; GR = gr * sc;
+    }
+    // до step_once: M^{n+1/2} и импульсы G^n
+    void uf_pre(long double& GL, long double& Gg, long double& GR) {
+        magnetization_B(uf_Mx, uf_My0, uf_Mz0);
+        uf_momentum(uf_My0, uf_Mz0, GL, Gg, GR);
+    }
+    // -[Pi_xx] на грани: Pi(внутри) - Pi(вакуум) для i_face с ячейкой k_in тела (поле на грани -- E^{n+1}, H^{n+1/2}).
+    long double uf_jump_at(const std::vector<long double>& E1, const std::vector<long double>& H1,
+                           const std::vector<long double>& M1, int i_face, int k_in) const {
+        if (uf_jump_tensor == UFJ_EH) return 0.0;   // касательные E, H непрерывны (1D, k = 0) -> [T^vac(E,H)] = 0
+        const long double fp = 4 * M_PI, ep8 = 8 * M_PI;
+        const long double Ef = E1[i_face], Hf = 0.5L * (H1[i_face - 1] + H1[i_face]);
+        const long double ein = (k_in < i_face) ? eps_A[i_face - 1] : eps_A[i_face + 1];
+        const long double Bin = Hf + fp * M1[k_in];
+        if (uf_jump_tensor == UFJ_M) return (ein * Ef * Ef + Hf * Bin) / ep8 - (Ef * Ef + Hf * Hf) / ep8;
+        return (Bin * Bin - Hf * Hf) / ep8;          // UFJ_EB: вакуумный тензор микроскопических E, B
+    }
+    // вклады одной поляризации; sp = +1 (TE), -1 (TM); c -- знак ротора: TE eps dE/dt = -dH/dx - 4 pi J (c = -1),
+    // dB/dt = -dE/dx - 4 pi K; TM: c = +1.
+    void uf_pol(const std::vector<long double>& E0, const std::vector<long double>& E1,
+                const std::vector<long double>& H1, const std::vector<long double>& H2,
+                const std::vector<long double>& M1, const std::vector<long double>& M2,
+                long double sp, long double c, UFSide& L, UFSide& R) const {
+        const long double fp = 4 * M_PI, ep8 = 8 * M_PI;
+        const int iL = gap_iL, iR = gap_iR;
+        // E-узлы: j_e x B, dP/dt x B (Bbar -- среднее B^{n+1/2} соседних ячеек; в граничных узлах зазора --
+        // только половина со стороны тела) и mu-грань (M_{i-1} H_i - M_i H_{i-1})/2
+        for (int i = 1; i < N; ++i) {
+            const bool inL = (i <= iL), inR = (i >= iR);
+            if (!inL && !inR) continue;
+            const long double dE = E1[i] - E0[i];
+            const long double J = (c * (H1[i] - H1[i-1]) / dx - eps_A[i] * dE / dt) / fp;
+            const long double Pd = (eps_A[i] - 1) * dE / (fp * dt);
+            const long double Ba = H1[i-1] + fp * M1[i-1], Bb = H1[i] + fp * M1[i];
+            const long double Bbar = (i == iL) ? 0.5L * Ba : ((i == iR) ? 0.5L * Bb : 0.5L * (Ba + Bb));
+            UFSide& S = inL ? L : R;
+            S.je  += sp * J * Bbar * dx;
+            S.dyn += sp * Pd * Bbar * dx;
+            S.fm  += 0.5L * (M1[i-1] * H1[i] - M1[i] * H1[i-1]);
+        }
+        // ячейки B: -(j_m x D), -(dM/dt x D), eps-грань между E-узлами k, k+1
+        for (int k = 0; k < N; ++k) {
+            const bool inL = (k < iL), inR = (k >= iR);
+            if (!inL && !inR) continue;
+            const long double b1 = H1[k] + fp * M1[k], b2 = H2[k] + fp * M2[k];
+            const long double K = (c * (E1[k+1] - E1[k]) / dx - (b2 - b1) / dt) / fp;
+            const long double Md = (M2[k] - M1[k]) / dt;
+            const long double Dbar = 0.5L * (eps_A[k] * E1[k] + eps_A[k+1] * E1[k+1]);
+            UFSide& S = inL ? L : R;
+            S.jm  += sp * K * Dbar * dx;
+            S.dyn += sp * Md * Dbar * dx;
+            S.fe  += -(eps_A[k+1] - eps_A[k]) * E1[k] * E1[k+1] / ep8;
+        }
+        // идеальные проводники x = x_min, x = x_max (E = 0): давление H B/(8 pi) крайних ячеек
+        L.pec += -H1[0] * (H1[0] + fp * M1[0]) / ep8;
+        R.pec +=  H1[N-1] * (H1[N-1] + fp * M1[N-1]) / ep8;
+        // скачок тензора на гранях x = -a, x = +a (столбец F_jump_vac; в сумму -- только при user_force_include_jump=1)
+        if (uf_fL >= 1 && uf_fL <= N - 1) L.jump += uf_jump_at(E1, H1, M1, uf_fL, uf_fL - 1);
+        if (uf_fR >= 1 && uf_fR <= N - 1) R.jump -= uf_jump_at(E1, H1, M1, uf_fR, uf_fR);
+    }
+    // после step_once: вклады за шаг по областям и импульсы G^{n+1}
+    void uf_post(UFSide& L, UFSide& R, long double& GL, long double& Gg, long double& GR) {
+        magnetization_B(uf_Mx, uf_My1, uf_Mz1);
+        L = UFSide(); R = UFSide();
+        if (upd_TE) uf_pol(Ey_new, Ey, Hz_new, Hz, uf_Mz0, uf_Mz1, +1.0L, -1.0L, L, R);
+        if (upd_TM) uf_pol(Ez_new, Ez, Hy_new, Hy, uf_My0, uf_My1, -1.0L, +1.0L, L, R);
+        uf_momentum(uf_My1, uf_Mz1, GL, Gg, GR);
     }
 
     // MODE: краткое описание выбранного режима (печать в main.cpp и через C API).

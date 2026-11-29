@@ -155,6 +155,20 @@ def reldiff(a, b):
     return abs(a-b)/max(abs(a), abs(b), 1e-300)
 
 
+ATOL = 1e-12   # FIX: величины, равные нулю с точностью до округления (напр. hysteresis_area ~1e-15 у Preisach
+               # с малой амплитудой, где петля вырождена), сравниваются по абсолютному допуску -- иначе
+               # отн. разность шума 1e-15 ~ 0.3 и make test падал, не доходя до test_gap_identity.
+
+
+def close(a, b, tol, atol=ATOL):
+    """(совпадает?, разность, вид): при |a|, |b| < atol -- абсолютная разность и допуск atol, иначе относительная и tol."""
+    if max(abs(a), abs(b)) < atol:
+        d = abs(a - b)
+        return d <= atol, d, 'абс.разн.'
+    d = reldiff(a, b)
+    return d <= tol, d, 'отн.разн.'
+
+
 CASES = [
     # имя, параметры, omega0, периоды, запись с, amp, алгоритм 2D, допуск
     ('JA_magnetic', dict(N=40, ferrite_model='JA'), 3.0, 12, 4, 1.0, 'rows', 1e-9),
@@ -186,10 +200,10 @@ def main():
         ok = True
         for k in ('dTxx_avg', 'P_avg', 'Pdiss_avg', 'force_per_power_code', 'rel_dif', 'hysteresis_area'):
             if k not in m_ref: continue
-            d = reldiff(m_ref[k], s[k])
-            flag = 'OK' if d <= tol else 'РАСХОЖДЕНИЕ'
-            ok &= d <= tol
-            print(f'   {k:22s} ноутбук={m_ref[k]: .12e}  mendrive={s[k]: .12e}  отн.разн.={d:.2e}  {flag}')
+            good, d, kind = close(m_ref[k], s[k], tol)
+            flag = 'OK' if good else 'РАСХОЖДЕНИЕ'
+            ok &= good
+            print(f'   {k:22s} ноутбук={m_ref[k]: .12e}  mendrive={s[k]: .12e}  {kind}={d:.2e}  {flag}')
         print(f'   P_src_avg={s["P_src_avg"]:.6e}  P_num={s["P_num_residual"]:.6e}  '
               f'rel(P_src+P_num, Pdiss)={s["rel_dif_src_plus_num"]:.3e}  пик RSS={s["peak_rss_mb"]:.1f} МБ')
         # MODE: новый конструктор с polarization=auto (обновляется только нужная пара) -- те же массивы

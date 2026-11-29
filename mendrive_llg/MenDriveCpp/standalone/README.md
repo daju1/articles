@@ -803,3 +803,234 @@ $R_{corr}=D_T^{corr}-D_g^{corr}$ (столбцы `D_T_corr, D_g_corr, R_corr`; �
 * `fdtd1d_ref.py`: FIX — при `src_sigma_fix=0` `Cj_e` был скаляром, и срез `Cj_e[1:N]` падал. Добавлены `Waveform`, `pulse_envelope`,
   `gap_nodes`, `gap_momentum`, `gap_flux`, `txx_old`, `run_gap`. Прежний API тот же.
 * Копии файлов до изменений — `backup_before_gap_diag/`.
+
+
+## 13. Медленная «мода» зазора, сила по формуле пользователя (32.1*), фит постоянной составляющей (`// SYNC:`, `// RAMP:`, `// USERFORCE:`, `// FIT:`)
+
+Метки: **ВЫВОД** — следует из схемы и уравнений, проверено кодом; **ТЕЗИС** — интерпретация.
+Копии файлов до изменений — `backup_before_user_force/`. Умолчания новых параметров дают прежние файлы побайтно (§13.8).
+
+### 13.1. Что такое медленная «мода» в `periods.csv` (ВЫВОД)
+
+Исходные наблюдения (прогон Linear, `magnetic_right`, $N=160$, amp $=5$, $\omega_0=3$, 6999 периодов записи):
+
+* $G_{gap}(t)$ в конце каждого периода — медленная синусоида: $\omega_{slow}=3.005\cdot10^{-4}$, $T_{slow}\approx2.09\cdot10^4$ ед. времени $\approx9980$ периодов накачки, амплитуда $0.0149$;
+* затухания нет ($\gamma<10^{-6}$), остаток фита мал ($\le10^{-5}$, фактически $1.8\cdot10^{-11}$);
+* $W_{field}$ (тоже в конце периода) колеблется на 45 %;
+* фит $G=a+bt+A\cos\omega_{slow}t+B\sin\omega_{slow}t$ даёт постоянный поток $-b=1.2\cdot10^{-10}$, т. е. $\approx2.5\cdot10^{-9}P_{src}$, или $8\cdot10^{-15}$ Н/кВт. Это ноль.
+
+**Причина — стробоскопический алиасинг второй гармоники, а не собственная мода.** Период записи («блок») содержит $spp=\mathrm{round}(T/\Delta t)$ шагов. Число $T/\Delta t$ не целое:
+$$\frac{T}{\Delta t}=\frac{2\pi/3}{5\cdot10^{-4}}=4188.7902,\qquad spp=4189,\qquad \tau=spp\,\Delta t=T+1.049\cdot10^{-4}.$$
+В установившемся вынужденном режиме импульс зазора $G(t)=\frac1{4\pi}\int E_yH_z\,dx$ и энергия $W(t)$ квадратичны по полю. Поэтому у них есть постоянная часть и гармоника $2\omega_0$.
+Отсчёты $t_k=k\tau$ сдвигаются по фазе $2\omega_0$ на $2\omega_0(\tau-T)$ за блок. Получается кажущаяся частота
+$$\omega_{alias}=\frac{2\omega_0\,|spp\,\Delta t-T|}{spp\,\Delta t}=3.004945\cdot10^{-4},\qquad T_{alias}=2.091\cdot10^4=9983\ \text{периодов}.$$
+Фит по `periods.csv` даёт $\omega_{slow}=3.004944\cdot10^{-4}$ — совпадение с $\omega_{alias}$ до $4\cdot10^{-8}$.
+$A_{slow}=0.01493$ — это амплитуда колебания $G(t)$ на частоте $2\omega_0$. Затухания нет, потому что это вынужденный установившийся отклик, а не свободная мода.
+Отсюда же:
+* колебания $W_{field}$ на 45 %;
+* колебание $D_T$ за период с амплитудой $\approx A_{slow}\,\omega_{alias}\approx4.5\cdot10^{-6}$ — $D_T=-\Delta G/\tau$ за блок неполного периода;
+* прежние «средние силы» $\sim10^{-6}$ по окну, которое не кратно $T_{alias}$.
+
+**Проверка остальных гипотез** (`linear1d.cavity_modes` — непрерывная задача; `fdtd1d_ref.yee_spectrum` — точный спектр матрицы шага Йи; та же геометрия, $\sigma_e^{left}=\sigma_m=3$, $\varepsilon=\mu=1$):
+
+| мода | непрерывная | Йи, $N=160$ | $Q$ | вывод |
+|---|---|---|---|---|
+| ближайшая к $\omega_0=3$ | $2.799-0.866i$ | $2.777-0.856i$ | 1.6 | затухает за $\sim1$ ед. времени; биения с ней нет |
+| следующая | $9.873-1.750i$ | $9.819-1.732i$ | 2.8 | — |
+| квазистатическая (магнитный поток, «DC от ramp») | — | $-2.22i$ | 0 | затухает через $\sigma_m$ феррита за 0.45 ед. |
+| сеточные у $\omega_{max}=\frac2{\Delta t}\arcsin\frac{\Delta t}{\Delta x}=400.7$ | — | $400.60-0.0038i$ | $5\cdot10^4$ | численные, к $\omega_0$ не алиасятся в медленную; затухают за $\sim260$ ед. |
+
+* Стенки PEC без потерь, но поле до PEC проходит через $\sigma_e$ (слева) и $\sigma_m$ (справа). Поэтому все физические моды сильно затухают.
+* Дисперсия Йи сдвигает собственные частоты на $\sim1\,\%$, но медленной моды не создаёт.
+* Резонанс широкий: $\Gamma\approx0.86$, и $\omega_0=3$ лежит внутри полуширины.
+
+**Подавление** (реализовано):
+1. `period_sync=1` (**лечение**): $\Delta t=T/\lceil T/(\Delta t_{frac}\Delta x)\rceil$, т. е. ровно $spp$ шагов на период; $\Delta t$ не больше прежнего, Курант не хуже.
+   Проверка numpy: $N=80$, $\Delta t_{frac}=0.5$, $\mu=3$, $\varepsilon=2$, 2400 периодов. Амплитуда медленной составляющей $G$: $1.88\cdot10^{-3}\to9.5\cdot10^{-11}$, подавление $2\cdot10^7$.
+2. `ramp_shape=cos2` — гладкое включение $S(x)=\frac{1-\cos\pi x}2$, $x=t/(KT)$, $K=$ `ramp_periods`. Меньше возбуждает свободные (в т. ч. сеточные) моды. От алиасинга не лечит.
+3. `gap_fit_slow=1` — фит медленной составляющей с ошибкой (§13.3). Нужен, если прогон уже сделан без `period_sync`.
+
+**Рекомендации.**
+* $\omega_0$: резонанс по ближайшей моде $\mathrm{Re}\,\omega\approx2.78$–$2.80$, но $Q\approx1.6$. Отклик на $\omega_0=3$ отличается от пикового мало. Чтобы стоять точно в пике, используйте скан (`omega0=0`); при `period_sync=1` $\Delta t$ пересчитывается под найденную частоту.
+* Окно без синхронизации должно быть кратно $T_{alias}$ (здесь 9983 периода, больше записи). Практически — только `period_sync=1`.
+* Если окно меньше $T_{alias}$, фит различает наклон и синусоиду хуже: ошибка $b$ растёт, это видно в `D_const_err`.
+
+**Результат для данного прогона** (`analyze_gap.py`): $D_{const}=-b=-1.9\cdot10^{-13}\pm3.4\cdot10^{-14}$. Ошибка — систематика окна (фит без первой/последней четверти); по AR(1) и бутстрэпу $\sim10^{-14}$.
+В физических единицах это $-1.4\cdot10^{-17}\pm2\cdot10^{-18}$ Н/кВт, или $4\cdot10^{-12}P_{src}/c$. Это ноль: остаток — неполнота модели фита на уровне $10^{-7}$ от $A_{slow}$.
+
+### 13.2. Параметры RAMP/SYNC
+
+| параметр | умолчание | смысл |
+|---|---|---|
+| `ramp_shape` | `linear` | `linear`: $\min(1,t/(KT))$ — как раньше; `cos2`: $S(t/(KT))$, $S(x)=\sin^2\frac{\pi x}2$ |
+| `period_sync` | `0` | `1`: $\Delta t=T/spp$, $spp=\lceil T/(\Delta t_{frac}\Delta x)-10^{-9}\rceil$; печатается `[sync] ... T/dt=...` |
+
+При `period_sync=0` и нецелом $T/\Delta t$ программа предупреждает (`[sync] ВНИМАНИЕ`) и печатает $\omega_{alias}$.
+В `summary.txt` (GAP) добавлены строки `T_over_dt`, `block_minus_T` ($spp\,\Delta t-T$), `omega_alias_2w0`, `T_alias_periods`.
+
+### 13.3. Фит медленной моды (`gap_fit_slow=1`, `analyze_gap.py`)
+
+После прогона `./mendrive` читает `periods.csv` и строит модель
+$$G(t)=a+b\,t+\sum_{j=1}^{J}\big(A_j\cos\omega_jt+B_j\sin\omega_jt\big),\qquad D_{const}=-b,$$
+а для каждой силы $F_*$ (средние за период) — её интеграл $I(t)=\sum_k F_k\tau=a+F_{const}\,t+\sum_j(\dots)$.
+* МНК: модифицированный Грам–Шмидт с переортогонализацией, `long double`.
+* $\omega_j$: минимум RSS на логарифмической сетке $[0.2$ цикла за запись, $0.98\pi/\tau]$ плюс золотое сечение; $J=$ `gap_fit_nharm`.
+* Для сил $\omega_j$ берутся из фита $G$.
+
+Ошибка $b$ — максимум из трёх оценок:
+* AR(1): $\sigma_b^{МНК}\sqrt{(1+\rho_1)/(1-\rho_1)}$;
+* блочный бутстрэп остатков: блок $=2\times$ лаг, на котором АКФ $<1/e$; `gap_fit_boot` реплик;
+* систематика окна: $|b-b(\text{без первой четверти})|$, $|b-b(\text{без последней четверти})|$.
+
+Строки `summary.txt`:
+* `omega_slow`, `T_slow`, `T_slow_periods`, `A_slow` (и `_2`, `_3` при $J>1$);
+* `omega_alias_2w0`, `slow_is_alias_2w0` ($|\omega_{slow}/\omega_{alias}-1|<10^{-3}$);
+* `D_const`, `D_const_err` и составляющие `_ols`, `_ar1`, `_boot`, `_sys`; `fit_resid_rms`, `fit_resid_max`, `fit_rho1`, `fit_acf_lag`;
+* `D_const_N_per_kW`;
+* `<F>_const`, `<F>_const_err`, `<F>_const_N_per_kW` для `F_user_sum`, `F_user_left`, `F_user_ferrite`, `F_user_right`, `F_user_faces`, `F_user_dyn`, `F_jump_vac`, `F_M_sum`, `D_T`.
+
+`python3 analyze_gap.py out/<прогон> [--nharm 2] [--boot 200] [--skip K] [--modes]` делает то же на numpy. Он печатает $D_{const}\pm$err, $F_*$ и предсказание алиасинга; с `--modes` — собственные моды резонатора.
+График `out/<прогон>/analyze_gap.png`: $G$ и фит, $D_T$ с линией $D_{const}$, остаток, $F_{user}$ по периодам.
+
+### 13.4. Сила по объёмной формуле пользователя (32.1*), вариант Б (`user_force=1`)
+
+**Формула** (Гаусс, $c=1$ в коде; `NOTE_user_force_vs_vacuum_tensor_2026-11-29.md`, `NOTE_delta_T_dynamic_2026-11-29.md`).
+Вариант Б: $\varepsilon,\mu$ вещественные; токи $\mathbf j_e=\sigma_e\mathbf E+\mathbf j_e^{src}$ и $\mathbf j_m=\sigma_m\mathbf H+\mathbf j_m^{src}$ — отдельно:
+$$f_x=\frac1c(\mathbf j_e\times\mathbf B)_x-\frac{s}{c}(\mathbf j_m\times\mathbf D)_x+\frac1c[\dot{\mathbf P}\times\mathbf B]_x-\frac1c[\dot{\mathbf M}\times\mathbf D]_x-\frac1{8\pi}\Big(E^2\partial_x\varepsilon+H^2\partial_x\mu\Big)+\partial_x\Phi'' ,$$
+где $\mathbf P=\frac{\varepsilon-1}{4\pi}\mathbf E$, $\mathbf M=\frac{\mathbf B-\mathbf H}{4\pi}$ (для JA/Preisach/LLG — из модели), $s=$ `user_force_jm_sign`.
+* $s=+1$ — знак «−» (дуальная сила Лоренца при $\mathrm{rot}\,\mathbf E=-\frac1c\dot{\mathbf B}-\frac{4\pi}c\mathbf j_m$, по умолчанию);
+* $s=-1$ — «+», как в (18.2).
+
+В 1D ($k=0$):
+* TE $(E_y,H_z)$: $f_x=j_{e,y}B_z+s\,j_{m,z}D_y+\dot P_yB_z+\dot M_zD_y-\dots$;
+* TM $(E_z,H_y)$: $f_x=-j_{e,z}B_y-s\,j_{m,y}D_z-\dot P_zB_y-\dot M_yD_z-\dots$;
+* $\rho_e=\rho_m=0$ ($E_x=B_x=0$).
+
+**Минковский** $f^M$ — то же без $f_{dyn}=\frac1c\dot{\mathbf P}\times\mathbf B-\frac1c\dot{\mathbf M}\times\mathbf D$ и с $s=+1$. Тождество (Тамм (105.3)–(105.4) с $\mathbf j_m$):
+$$\partial_t g^M_x+\partial_x\Pi_{xx}=-f^M_x,\qquad g^M_x=\frac{(\mathbf D\times\mathbf B)_x}{4\pi c}.$$
+
+**Дискретизация, согласованная со схемой Йи** (ВЫВОД, проверено: `fdtd1d_ref.UserForceRef`). Дискретный импульс поля:
+$$G^n=\frac{\Delta x}{4\pi}\sum_kB_k^{n+1/2}\,\frac{D_k^n+D_{k+1}^n}2\quad(\text{TM: со знаком минус}),\qquad D=\varepsilon E,\quad B=H+4\pi M.$$
+Схема даёт **точно** (алгебраически) $G^{n+1}-G^n=-\Delta t\,F^M$, где $F^M$ — сумма по ячейкам:
+$$je_i=s_p\,J_i\,\bar B_i\,\Delta x,\qquad jm_k=s_p\,K_k\,\bar D_k\,\Delta x,$$
+$$fe_k=-\frac{(\varepsilon_{k+1}-\varepsilon_k)E_kE_{k+1}}{8\pi},\qquad fm_i=\frac{M_{i-1}H_i-M_iH_{i-1}}2,$$
+$$pec=\mp\frac{H B}{8\pi}\ \text{в крайних ячейках}.$$
+Здесь:
+* $J$ и $K$ — из дискретных законов Ампера и Фарадея. Это $\sigma_eE$ + сторонний ток и $\sigma_mH$ + сторонний ток + невязка неявного шага JA/Preisach;
+* $s_p=+1$ (TE), $-1$ (TM); $\bar B_i=\frac{B_{i-1}+B_i}2$, $\bar D_k=\frac{D_k+D_{k+1}}2$;
+* моменты времени: $E^{n+1}$, $H,M,B$ на $n+\frac12$; $\dot M=(M^{n+3/2}-M^{n+1/2})/\Delta t$; $\dot P=(\varepsilon-1)(E^{n+1}-E^n)/(4\pi\Delta t)$.
+
+Член $f_{dyn}$ дискретизован так же, как токи: $dynP_i=s_p\dot P_i\bar B_i\Delta x$, $dynM_k=s_p\dot M_k\bar D_k\Delta x$.
+Для $M=\chi H$ выражение $fm$ — точная дискретная форма $-\frac{H^2}{8\pi}\nabla\mu$ на грани. Для нелинейного $M$ это $\frac12(M\partial_xH-H\partial_xM)=-\frac{H^2}{8\pi}\partial_x\mu_{сек}$ с секущей $\mu_{сек}=B/H$; поэтому в объёме гистерезисного феррита $fm\ne0$.
+
+**Области**:
+* левое тело — H-ячейки $[0,i_L)$ (стенка + её PEC $x_{min}$);
+* правое — $[i_R,N)$, где $i_{L,R}$ — узлы зазора `gap_iL`, `gap_iR`.
+
+Точно по областям:
+$$F^M_L=-T^Y_{i_L}-\frac{dG_L}{dt},\qquad F^M_R=+T^Y_{i_R}-\frac{dG_R}{dt}\ \Rightarrow\ F^M_{sum}=D_T-\frac{d(G_L+G_R)}{dt}.$$
+В конвенции кода (сила на тела по $+x$) за окно $\langle F^M_{sum}\rangle=\langle D_T\rangle=-\langle dG_{gap}/dt\rangle\to0$. Знак «$F^M_{sum}=-D_T$» из постановки соответствует силе на поле/зазор.
+
+**Скачок тензора на гранях** (`F_jump_vac`, только $x=\pm a$, как (32.5*)–(32.6*)): $-[\Pi_{xx}]$ по форме `user_force_jump_tensor`:
+* `EH` — вакуумный $T(\mathbf E,\mathbf H)$. В 1D $k=0$ касательные $E,H$ непрерывны, поэтому скачок $\equiv0$: «сила на поверхностные заряды» здесь нулевая;
+* `M` — Минковский $\frac{\varepsilon E^2+HB}{8\pi}$. Он равен $\delta$-силе граней, которая уже есть в $fe+fm$;
+* `EB` — вакуумный $T(\mathbf E,\mathbf B)$, сила на поверхностный ток намагниченности.
+
+По умолчанию `user_force_include_jump=0`: столбец только показывается. При `=1` он прибавляется к `F_user_*` — это **двойной учёт** грани по NOTE_delta_T §2.4 (сила на грань уже есть в (32.1*)). Режим нужен для сравнения со схемой (32.6*).
+
+**Стрикция** $\partial_x\Phi''$ — полный градиент. По телу, окружённому вакуумом, и по «феррит + PEC» она даёт 0, поэтому не вычисляется. По отдельности феррит и PEC её не разделяют: $\Phi''\ne0$ на их общей границе.
+
+**Столбцы `periods.csv`** (средние за период; после столбцов GAP):
+
+| столбец | что это |
+|---|---|
+| `F_user_left` | левая стенка + её PEC ($x_{min}$), по (32.1*) |
+| `F_user_ferrite` | феррит: объём (вкл. силу на сторонний магнитный ток `magnetic_right`) + грань $x=+a$ |
+| `F_user_right` | PEC за ферритом ($x_{max}$): $\frac{HB}{8\pi}$ |
+| `F_user_sum` | сумма трёх |
+| `F_user_faces` | $-\frac{E^2\nabla\varepsilon+H^2\nabla\mu}{8\pi}$ по всем граням (для нелинейного $M$ — и объём, см. выше) |
+| `F_user_dyn` | $\int f_{dyn}$ по обоим телам |
+| `F_jump_vac` | $-[\Pi]$ на гранях $x=\pm a$ (см. выше) |
+| `F_pec_L` | PEC $x_{min}$ (входит в `F_user_left`) |
+| `F_M_left`, `F_M_right`, `F_M_sum` | Минковский по областям (правое = феррит + PEC) |
+| `D_T_flux` | $\langle T^Y(i_R)-T^Y(i_L)\rangle$ |
+| `dGb_dt` | $\Delta(G_L+G_R)/\tau$ |
+| `R_M`, `R_M_rel` | $F^M_{sum}-D_T+dG_b/dt$ (тождество: 0) и его отношение к масштабу |
+| `G_L`, `G_R` | импульсы тел в конце периода |
+
+В `summary.txt` — средние по окну (`*_avg`), `*_N_per_kW` ($10^5F/(cP_{src})$), `R_M_window`, `R_M_rel_max_period`, `hyst_fraction` $=P_{H\dot M}/P_{src}$ и `P_num_over_P_src`.
+При `gap_fit_slow=1` добавляются `*_const±err` (§13.3).
+
+### 13.5. Проверки (`tests/test_user_force.py`, `make test-uf`)
+
+1. numpy, TE и TM, $\varepsilon_f=2$, $\mu=3$, $\sigma_e$, $\sigma_m$:
+   * $\max|R_M|/$масштаб $=1.6\cdot10^{-16}$;
+   * `F_user_sum` $=$ `F_M_sum` + `F_user_dyn` (+ `F_jump_vac`) до $5\cdot10^{-16}$;
+   * `F_jump_vac`$\equiv0$ для `EH`.
+2. numpy против точного линейного решения (`linear1d.solve_linear`, вариант Б: $\langle f_{dyn,x}\rangle=\frac{\omega(\varepsilon-\mu)}{8\pi c}\mathrm{Im}(E_yH_z^*)$), `period_sync=1`, `cos2`. Первый порядок по $N$ (границы сред на сетке Йи):
+
+| величина | точное | ошибка $N=80$ | $N=160$ |
+|---|---|---|---|
+| `F_M_right` $=\langle\Pi(a)\rangle$ (TE `jm_z_right`) | $6.0349\cdot10^{-3}$ | $8.3\cdot10^{-3}$ | $3.3\cdot10^{-3}$ |
+| `F_user_dyn` (TE) | $6.4207\cdot10^{-4}$ | $2.6\cdot10^{-3}$ | $2.9\cdot10^{-3}$ |
+| `F_user_right` $=\mu\langle H^2\rangle/8\pi$ (TE) | $5.0535\cdot10^{-3}$ | $1.8\cdot10^{-2}$ | $8.2\cdot10^{-3}$ |
+| `F_M_right` (TM `je_z_left`) | $2.2580\cdot10^{-3}$ | $8.1\cdot10^{-2}$ | $4.0\cdot10^{-2}$ |
+
+   Грань по отдельности сходится медленнее: на $N=160$ `F_user_faces` отличается от точного на 7 %, потому что $\varepsilon$- и $\mu$-грань разнесены на полъячейки. Полная сила тела сходится, как в таблице.
+3. `./mendrive` против numpy: столбцы `F_*` до $10^{-8}$ от масштаба. Случаи: TE; TM с $s=-1$, `include_jump=1`, `M`; TE `je_y_left` с `EB`.
+4. Алиасинг и фит:
+   * без `period_sync` — `slow_is_alias_2w0=1`;
+   * с `period_sync=1` — $A_{slow}$ меньше в $>10^3$ раз (numpy: $2\cdot10^7$);
+   * C++ фит совпадает с `analyze_gap.fit_slow`.
+5. Умолчания:
+   * явные умолчания новых параметров дают побайтно те же файлы;
+   * при `user_force=1` прежние столбцы `periods.csv`, `timeseries.csv` и строки `summary.txt` не меняются;
+   * Preisach: $\max|R_M|/$масштаб $<10^{-10}$ (невязка неявного шага входит в $K$).
+
+`tests/compare_ctypes.py`, FIX: величины с $|a|,|b|<10^{-12}$ (например, `hysteresis_area`$\sim10^{-15}$ у Preisach с вырожденной петлёй) сравниваются по абсолютному допуску $10^{-12}$. Раньше относительная разность шума ($0.39$, $0.25$) роняла `make test` до `test_gap_identity`.
+
+### 13.6. Интерпретация и критерий кандидата
+
+* **ВЫВОД.** Максвеллов (Минковский) баланс в зазоре и по телам выполняется на сетке точно: $F^M_{sum}=D_T-\frac{d(G_L+G_R)}{dt}$.
+  Все поля ограничены. Поэтому $\langle F^M_{sum}\rangle$ и $D_{const}$ стремятся к 0 как $1/\tau_{окна}$, а с `period_sync` — до уровня переходного процесса. Это гарантировано схемой и не является измерением.
+* **ВЫВОД.** Информативна только `F_user_sum` $=F^M_{sum}+\int f_{dyn}+(s-1)\int jm$ (+ `F_jump_vac` при `include_jump=1`).
+  * Linear с $\varepsilon=\mu=1$ (прогон из §13.1): $f_{dyn}\equiv0$, поэтому `F_user_sum`$\,\equiv\,$`F_M_sum`$\,\to0$. Формула пользователя тут нового не даёт.
+  * $\mu\ne1$ или $\varepsilon\ne1$ в линейном феррите: `F_user_sum`$\,\to\int\langle f_{dyn}\rangle$ — это $\Sigma^{(Б)}$ заметки, он ненулевой (в тесте §13.5: $6.4\cdot10^{-4}$ при amp $=1$).
+  * Нелинейный/гистерезисный $M$ (Preisach, JA, LLG): $\int\dot M_zD_y$ и объёмная $fm$ — кандидаты на вклад, растущий с долей гистерезиса.
+* **ВЫВОД.** При `magnetic_right` в `F_user_ferrite` входит сила на сторонний магнитный ток. При $s=-1$ она меняет знак: `F_user_sum` меняется на $-2\int jm$, в тесте с $\sim10^{-3}$ до $\sim10^{-2}$. Знак $s$ — открытый вопрос NOTE (п. 4).
+* **Критерий кандидата** (`user_force_test.sh` печатает его по каждой серии): `F_user_sum_const`
+  1. сходится по $N$ и `n_newton`;
+  2. $\gg$ err (в таблице «значим» при $>5$ err);
+  3. растёт с долей гистерезиса `hyst_fraction` при фиксированной $P_{src}$.
+
+  Иначе это численный или модельный артефакт. В частности, `P_num_over_P_src` должна быть $\ll$ `hyst_fraction`.
+* **ТЕЗИС.** Даже ненулевая `F_user_sum` при точном $F^M_{sum}\to0$ означает лишь несогласованность (32.1*) с балансом импульса в веществе (NOTE_delta_T §2.4, §3): «опору на вакуум» зазор не даёт, потому что тензор в зазоре сбалансирован тождественно.
+
+### 13.7. Команды (docker) и что смотреть
+
+```bash
+./docker/run.sh make && ./docker/run.sh make test          # + tests/test_user_force.py (около минуты)
+./docker/run.sh make test-uf                               # только USERFORCE/SYNC/FIT
+./docker/run.sh bash user_force_test.sh                    # Linear N=80/160/320 (минуты) + Preisach amp=30 n_newton=20 N=160 (часы)
+./docker/run.sh env SKIP_PR=1 bash user_force_test.sh      # только Linear
+./docker/run.sh env SKIP_LIN=1 PR_NS="160 320" PR_NN="4 20" bash user_force_test.sh   # сходимость Preisach
+./docker/run.sh env MU_LIN=3 EPS_F=2 SKIP_PR=1 OUT=out/uf_mu3 bash user_force_test.sh # Linear с f_dyn != 0
+./docker/run.sh python3 analyze_gap.py out/user_force_test/lin_N160 --modes
+./docker/run.sh python3 analyze_gap.py out/N160_lin_gap    # старый прогон без period_sync: алиасинг и D_const
+```
+Что смотреть:
+* `[sync]` в начале прогона — `T/dt` целое (или предупреждение с $\omega_{alias}$);
+* `[main] FIT: omega_slow=... (алиас 2w0: ..., совпадает)` и `D_const=... +- ...`;
+* `[main] USERFORCE: ... R_M=... max|R_M|/scale` — должно быть $\sim10^{-16}$…$10^{-18}$;
+* `out/user_force_test/user_force_table.txt`: `D_const±err`, `F_user_sum_c±err`, `F_user_dyn`, `гист.доля`, `P_num/Psrc`, Н/кВт, `A_slow`, флаг алиаса и вывод по критерию §13.6.
+
+### 13.8. Совместимость
+
+* Новые параметры:
+  * `ramp_shape`, `period_sync`, `user_force*` — kind 2: в подпись чекпойнта попадают, только если отличаются от умолчания;
+  * `gap_fit_*` — служебные (kind 1).
+* Умолчания (`linear`, `0`, `0`, `1`, `0`, `EH`) дают побайтно прежние `periods.csv`, `timeseries.csv`, `summary.txt`. Исключение — строки §13.2 в блоке GAP при `gap_diag=1`; это только добавленные строки.
+* Ядро при умолчаниях бит-в-бит прежнее: `compare_ctypes.py`, C API не менялся.
+* `user_force` на динамику не влияет: только чтение полей и $M$.
+* Состояние накопителей — блок `UFRC` после `GAPD` в `checkpoint.bin`. Из чекпойнта без блока текущие период и окно выводятся как NaN. `user_force` между запуском и `--resume` не менять.
+* `fdtd1d_ref.py`: добавлены `ramp_shape`, `dt_override`, атрибуты `Ey_prev`, `Ez_prev`, `eps_A`, `mu_yB`, `mu_zB`, а также `UserForceRef`, `run_user_force`, `yee_spectrum`. `linear1d.py`: `cavity_modes`. Прежний API тот же.

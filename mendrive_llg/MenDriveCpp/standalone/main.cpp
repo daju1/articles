@@ -149,6 +149,18 @@ static const ParamDef PARAMS[] = {
     // --- GAP: диагностика тождества импульса в вакуумном зазоре (README §12); на динамику не влияет
     {"gap_diag",        "1",        1, "1 = D_T, D_g, R_gap в periods.csv и summary.txt; 0 = файлы в точности как раньше"},
     {"tensor_correction","none",    1, "none | user -- поправка Delta T_xx, Delta g_x (хуки extra_stress_xx / extra_momentum_x)"},
+    // --- RAMP/SYNC (README §13.1--13.2): по умолчанию -- прежнее поведение бит-в-бит
+    {"ramp_shape",      "linear",   2, "linear: разгон t/(ramp_periods*T) (как раньше) | cos2: (1-cos(pi t/(ramp_periods*T)))/2 -- гладкое включение"},
+    {"period_sync",     "0",        2, "1 = dt = T/ceil(T/(dt_frac*dx)): целое число шагов на период -> нет стробоскопического алиасинга 2*omega0 (README §13.1)"},
+    // --- USERFORCE: сила по объёмной формуле пользователя (32.1*), вариант Б (README §13.4); на динамику не влияет
+    {"user_force",      "0",        2, "1 = F_user_* (32.1*, вариант Б) и баланс Минковского по областям (F_M_*, R_M) в periods.csv и summary.txt"},
+    {"user_force_jm_sign","1",      2, "знак члена -(1/c) j_m x D: 1 = «−» (дуальная сила Лоренца, по умолчанию) | -1 = «+» (как в (18.2))"},
+    {"user_force_include_jump","0", 2, "1 = прибавить F_jump_vac (скачок тензора на гранях x=-a, x=+a, (32.6*)) к F_user -- ДВОЙНОЙ учёт грани (README §13.4)"},
+    {"user_force_jump_tensor","EH", 2, "тензор для F_jump_vac: EH (вакуумный T(E,H); в 1D k=0 скачок = 0) | M (Минковский = дельта-сила граней) | EB (вакуумный T(E,B))"},
+    // --- FIT: медленная мода и постоянная составляющая по periods.csv после прогона (README §13.3)
+    {"gap_fit_slow",    "0",        1, "1 = МНК-фит G(t)=a+b*t+sum_j(A_j cos w_j t+B_j sin w_j t) и интегралов F_*: D_const=-b, F_*_const, ошибки -> summary.txt"},
+    {"gap_fit_nharm",   "1",        1, "число медленных частот w_j (поиск по сетке RSS + золотое сечение)"},
+    {"gap_fit_boot",    "200",      1, "реплик блочного бутстрэпа остатков для ошибки (0 = только МНК и AR(1))"},
     {"threads",         "1",        1, "потоков (ячейки феррита в прогоне; частоты в скане)"},
     {"checkpoint_every_periods","100", 1, "чекпойнт каждые K периодов"},
     {"checkpoint_every_sec","1800", 1, "...и не реже, чем раз в S секунд"},
@@ -266,7 +278,26 @@ static int effective_n_hyst(const Config& c) {
     return (int)n;
 }
 
-static std::unique_ptr<MenDriveSim> make_sim(const Config& c, int threads) {
+// RAMP/USERFORCE
+static int ramp_code(const Config& c) {
+    return code_of(c.s("ramp_shape"), {{"linear", 0}, {"cos2", 1}}, "ramp_shape");
+}
+static int jump_tensor_code(const Config& c) {
+    return code_of(c.s("user_force_jump_tensor"), {{"EH", UFJ_EH}, {"M", UFJ_M}, {"EB", UFJ_EB}}, "user_force_jump_tensor");
+}
+// SYNC: dt = T/spp, spp = ceil(T/(dt_frac*dx)) -> ровно spp шагов на период; dt <= dt_frac*dx (Курант не хуже).
+// Считается в double теми же выражениями, что T = 2 pi/omega в plan_run и fdtd1d_ref.py (sync_dt), чтобы числа
+// шагов int(n_periods*T/dt) совпадали с numpy-эталоном.
+static double synced_dt(const Config& c, double omega) {
+    const double a = c.d("a"), h_l = c.d("h_l"), h_r = c.d("h_r");
+    const double dx = ((a + h_r) - (-(a + h_l))) / (double)c.i("N");
+    const double T = 2 * M_PI / omega;
+    const double spp = std::max(1.0, std::ceil(T / (c.d("dt_frac") * dx) - 1e-9));
+    return T / spp;
+}
+
+// SYNC: omega_sync > 0 и period_sync=1 -> dt = synced_dt (иначе dt = dt_frac*dx, как раньше)
+static std::unique_ptr<MenDriveSim> make_sim(const Config& c, int threads, double omega_sync = 0.0) {
     ModeOptions mo;   // MODE
     mo.polarization = polarization_code(c);
     mo.src_k_phase = c.d("src_k_phase");
@@ -281,6 +312,9 @@ static std::unique_ptr<MenDriveSim> make_sim(const Config& c, int threads) {
     mo.src_cycles = (int)c.i("src_cycles");
     mo.src_on_periods = c.d("src_on_periods"); mo.src_off_periods = c.d("src_off_periods");
     mo.src_pulse_edge = c.d("src_pulse_edge");
+    // RAMP/SYNC
+    mo.ramp_shape = ramp_code(c);
+    if (c.i("period_sync") != 0 && omega_sync > 0) mo.dt_override = synced_dt(c, omega_sync);
     return std::unique_ptr<MenDriveSim>(new MenDriveSim(
         (int)c.i("N"), c.d("a"), c.d("h_l"), c.d("h_r"), c.d("dt_frac"),
         excitation_code(c), ferrite_code(c), bias_code(c), c.d("H0_bias"),
@@ -584,11 +618,263 @@ static bool load_gap(FILE* f, GapState& g) {
     return true;
 }
 
+// ============================================================================
+// USERFORCE: накопители силы пользователя и баланса Минковского (README §13.4). Пишутся в чекпойнт
+// блоком 'UFRC' сразу после 'GAPD' (только при user_force=1). Из чекпойнта без блока текущие период/окно -> NaN.
+// ============================================================================
+enum { UF_UL, UF_UF, UF_UR, UF_US, UF_FACES, UF_DYN, UF_JUMP, UF_PECL, UF_ML, UF_MR, UF_MS, UF_DT, UF_SC, UF_NACC };
+static const char* UF_NAMES[UF_SC] = {"F_user_left", "F_user_ferrite", "F_user_right", "F_user_sum", "F_user_faces",
+                                      "F_user_dyn", "F_jump_vac", "F_pec_L", "F_M_left", "F_M_right", "F_M_sum", "D_T_flux"};
+static const char* UF_COLS = ",F_user_left,F_user_ferrite,F_user_right,F_user_sum,F_user_faces,F_user_dyn,F_jump_vac,"
+                             "F_pec_L,F_M_left,F_M_right,F_M_sum,D_T_flux,dGb_dt,R_M,R_M_rel,G_L,G_R";
+struct UFState {
+    int32_t blk_valid = 0, win_valid = 0, pad0_ = 0, pad1_ = 0;
+    long double Gb_blk0 = 0, Gb_win0 = 0;     // G_L + G_R в начале периода / окна
+    long double Rrel_max = 0;                 // max |R_M|/scale по периодам
+    KahanL b[UF_NACC], w[UF_NACC];            // суммы по шагам: период, окно (last_frac)
+};
+static const char UF_MAGIC[4] = {'U', 'F', 'R', 'C'};
+static bool save_uf(FILE* f, const UFState& u) {
+    const uint32_t sz = sizeof(UFState);
+    return fwrite(UF_MAGIC, 1, 4, f) == 4 && ck_write_pod(f, sz) && ck_write_pod(f, u);
+}
+static bool load_uf(FILE* f, UFState& u) {
+    char mg[4]; uint32_t sz = 0;
+    if (fread(mg, 1, 4, f) != 4 || std::memcmp(mg, UF_MAGIC, 4) != 0) return false;
+    if (!ck_read_pod(f, sz) || sz != sizeof(UFState)) return false;
+    UFState tmp;
+    if (!ck_read_pod(f, tmp)) return false;
+    u = tmp;
+    return true;
+}
+// мгновенные (за шаг) значения столбцов из вкладов областей; s -- user_force_jm_sign, inc -- user_force_include_jump
+static void uf_combine(const UFSide& L, const UFSide& R, long double s, int inc, long double* v) {
+    v[UF_UL] = L.je + s * L.jm + L.fe + L.fm + L.dyn + L.pec + inc * L.jump;   // левая стенка + её PEC (x = x_min)
+    v[UF_UF] = R.je + s * R.jm + R.fe + R.fm + R.dyn + inc * R.jump;           // феррит (объём + грань x = +a)
+    v[UF_UR] = R.pec;                                                           // PEC за ферритом (x = x_max)
+    v[UF_US] = v[UF_UL] + v[UF_UF] + v[UF_UR];
+    v[UF_FACES] = L.fe + L.fm + R.fe + R.fm;
+    v[UF_DYN] = L.dyn + R.dyn;
+    v[UF_JUMP] = L.jump + R.jump;
+    v[UF_PECL] = L.pec;
+    v[UF_ML] = L.je + L.jm + L.fe + L.fm + L.pec;                               // Минковский (знак «−», без f_dyn)
+    v[UF_MR] = R.je + R.jm + R.fe + R.fm + R.pec;
+    v[UF_MS] = v[UF_ML] + v[UF_MR];
+}
+
+// ============================================================================
+// FIT: медленная мода и постоянная составляющая по periods.csv (README §13.3)
+//   y(t) = a + b t + sum_j (A_j cos w_j t + B_j sin w_j t),  МНК (модифицированный Грам--Шмидт, long double).
+//   Для G_gap: D_const = -b. Для сил F_*: y = int F dt (кумулятивная сумма F_k*tau), F_const = b.
+//   w_j: минимум RSS на логарифмической сетке [0.2 цикла за окно, 0.98 Найквиста периода] + золотое сечение.
+//   Ошибка b: max(МНК*sqrt((1+rho)/(1-rho)) [AR(1)], блочный бутстрэп остатков (блок = 2 времени корреляции,
+//   ω фиксированы), систематика окна |b(без 1-й четверти) - b|, |b(без последней четверти) - b|).
+// ============================================================================
+struct QRFit {
+    int n = 0, p = 0;
+    std::vector<std::vector<long double>> Q, Rm;
+    bool factor(const std::vector<std::vector<long double>>& X) {
+        p = (int)X.size(); n = p ? (int)X[0].size() : 0;
+        if (p == 0 || n <= p) return false;
+        Q = X; Rm.assign((size_t)p, std::vector<long double>((size_t)p, 0.0L));
+        for (int j = 0; j < p; ++j) {
+            long double n0 = 0; for (int k = 0; k < n; ++k) n0 += Q[j][k] * Q[j][k];
+            n0 = std::sqrt(n0);
+            for (int pass = 0; pass < 2; ++pass)          // повторная ортогонализация («twice is enough»)
+                for (int i = 0; i < j; ++i) {
+                    long double r = 0; for (int k = 0; k < n; ++k) r += Q[i][k] * Q[j][k];
+                    Rm[i][j] += r; for (int k = 0; k < n; ++k) Q[j][k] -= r * Q[i][k];
+                }
+            long double nn = 0; for (int k = 0; k < n; ++k) nn += Q[j][k] * Q[j][k];
+            nn = std::sqrt(nn);
+            if (!(nn > 1e-12L * n0) || !(n0 > 0)) return false;   // столбцы (почти) линейно зависимы
+            Rm[j][j] = nn; for (int k = 0; k < n; ++k) Q[j][k] /= nn;
+        }
+        return true;
+    }
+    void solve(const std::vector<long double>& y, std::vector<long double>& c, std::vector<long double>& r) const {
+        r = y; std::vector<long double> qy((size_t)p, 0.0L);
+        for (int j = 0; j < p; ++j) {
+            long double s = 0; for (int k = 0; k < n; ++k) s += Q[j][k] * r[k];
+            qy[j] = s; for (int k = 0; k < n; ++k) r[k] -= s * Q[j][k];
+        }
+        c.assign((size_t)p, 0.0L);
+        for (int i = p - 1; i >= 0; --i) {
+            long double s = qy[i]; for (int j = i + 1; j < p; ++j) s -= Rm[i][j] * c[j];
+            c[i] = s / Rm[i][i];
+        }
+    }
+    long double inv_diag(int idx) const {   // [(X^T X)^{-1}]_{idx,idx} = sum_j (R^{-1})_{idx,j}^2
+        std::vector<std::vector<long double>> Ri((size_t)p, std::vector<long double>((size_t)p, 0.0L));
+        for (int j = 0; j < p; ++j)
+            for (int i = j; i >= 0; --i) {
+                long double s = (i == j) ? 1.0L : 0.0L;
+                for (int k = i + 1; k <= j; ++k) s -= Rm[i][k] * Ri[k][j];
+                Ri[i][j] = s / Rm[i][i];
+            }
+        long double d = 0; for (int j = idx; j < p; ++j) d += Ri[idx][j] * Ri[idx][j];
+        return d;
+    }
+};
+struct SlowFit {
+    bool ok = false; int n = 0, p = 0, boot_L = 0, n_boot = 0;
+    std::vector<double> w, amp;
+    int acf_lag = 0;
+    double b = NaN, se_ols = NaN, se_ar1 = NaN, se_boot = NaN, se_sys = NaN, rho = NaN, rms = NaN, maxres = NaN, t_span = NaN;
+    double err() const {   // max(AR(1), бутстрэп, чувствительность к окну)
+        double e = se_ar1;
+        if (std::isfinite(se_boot) && !(se_boot <= e)) e = se_boot;
+        if (std::isfinite(se_sys) && !(se_sys <= e)) e = se_sys;
+        return e;
+    }
+};
+static void slow_design(const std::vector<long double>& t, long double t0, long double hs, const std::vector<double>& w,
+                        std::vector<std::vector<long double>>& X) {
+    const size_t n = t.size();
+    X.assign(2 + 2 * w.size(), std::vector<long double>(n, 0.0L));
+    for (size_t k = 0; k < n; ++k) {
+        const long double tc = t[k] - t0;
+        X[0][k] = 1.0L; X[1][k] = tc / hs;
+        for (size_t j = 0; j < w.size(); ++j) {
+            X[2 + 2 * j][k] = std::cos((long double)w[j] * tc);
+            X[3 + 2 * j][k] = std::sin((long double)w[j] * tc);
+        }
+    }
+}
+static long double slow_rss(const std::vector<long double>& t, const std::vector<long double>& y, long double t0,
+                            long double hs, const std::vector<double>& w) {
+    std::vector<std::vector<long double>> X; slow_design(t, t0, hs, w, X);
+    QRFit qr; if (!qr.factor(X)) return std::numeric_limits<long double>::infinity();
+    std::vector<long double> c, r; qr.solve(y, c, r);
+    long double s = 0; for (long double v : r) s += v * v;
+    return s;
+}
+// наклон b при фиксированных w по строкам [i0, i1) (для оценки чувствительности к окну)
+static double slope_fixed(const std::vector<long double>& t, const std::vector<long double>& y, const std::vector<double>& w,
+                          size_t i0, size_t i1) {
+    if (i1 <= i0 + 2 * w.size() + 4) return NaN;
+    std::vector<long double> ts(t.begin() + i0, t.begin() + i1), ys(y.begin() + i0, y.begin() + i1);
+    const long double t0 = 0.5L * (ts.front() + ts.back()), hs = 0.5L * (ts.back() - ts.front());
+    if (!(hs > 0)) return NaN;
+    std::vector<std::vector<long double>> X; slow_design(ts, t0, hs, w, X);
+    QRFit qr; if (!qr.factor(X)) return NaN;
+    std::vector<long double> c, r; qr.solve(ys, c, r);
+    return (double)(c[1] / hs);
+}
+static SlowFit slow_fit(const std::vector<long double>& t, const std::vector<long double>& y, int nharm,
+                        const std::vector<double>& w_given, double tau, int nboot) {
+    SlowFit F; const int n = (int)t.size(); F.n = n;
+    if (n < 12) return F;
+    const long double t0 = 0.5L * (t.front() + t.back()), hs = 0.5L * (t.back() - t.front());
+    F.t_span = (double)(2 * hs);
+    if (!(hs > 0)) return F;
+    std::vector<double> ws = w_given;
+    if (ws.empty() && nharm > 0) {
+        const double wlo = 2 * M_PI * 0.2 / (double)(2 * hs), whi = 0.98 * M_PI / tau;
+        for (int j = 0; j < nharm && whi > wlo; ++j) {
+            const int NG = 1200;
+            std::vector<double> grid(NG);
+            for (int g = 0; g < NG; ++g) grid[g] = wlo * std::pow(whi / wlo, (double)g / (NG - 1));
+            int gb = -1; long double best = std::numeric_limits<long double>::infinity();
+            for (int g = 0; g < NG; ++g) {
+                bool taken = false;   // не повторять уже найденные частоты
+                for (double wo : ws) if (std::fabs(grid[g] / wo - 1) < 2e-3) taken = true;
+                if (taken) continue;
+                std::vector<double> wt = ws; wt.push_back(grid[g]);
+                const long double r = slow_rss(t, y, t0, hs, wt);
+                if (r < best) { best = r; gb = g; }
+            }
+            if (gb < 0) break;
+            double lo = grid[std::max(0, gb - 1)], hi = grid[std::min(NG - 1, gb + 1)];
+            const double gr = 0.5 * (std::sqrt(5.0) - 1);
+            double x1 = hi - gr * (hi - lo), x2 = lo + gr * (hi - lo);
+            auto fw = [&](double wv) { std::vector<double> wt = ws; wt.push_back(wv); return slow_rss(t, y, t0, hs, wt); };
+            long double f1 = fw(x1), f2 = fw(x2);
+            for (int it = 0; it < 60; ++it) {
+                if (f1 < f2) { hi = x2; x2 = x1; f2 = f1; x1 = hi - gr * (hi - lo); f1 = fw(x1); }
+                else         { lo = x1; x1 = x2; f1 = f2; x2 = lo + gr * (hi - lo); f2 = fw(x2); }
+            }
+            ws.push_back(0.5 * (lo + hi));
+        }
+    }
+    std::vector<std::vector<long double>> X; slow_design(t, t0, hs, ws, X);
+    QRFit qr; if (!qr.factor(X)) return F;
+    std::vector<long double> c, r; qr.solve(y, c, r);
+    F.p = qr.p; F.w = ws;
+    for (size_t j = 0; j < ws.size(); ++j) F.amp.push_back((double)std::hypot(c[2 + 2 * j], c[3 + 2 * j]));
+    F.b = (double)(c[1] / hs);
+    long double rss = 0, mx = 0, r01 = 0;
+    for (int k = 0; k < n; ++k) { rss += r[k] * r[k]; mx = std::max(mx, (long double)std::fabs(r[k])); if (k) r01 += r[k] * r[k - 1]; }
+    F.rms = (double)std::sqrt(rss / n); F.maxres = (double)mx;
+    const long double s2 = (n > F.p) ? rss / (n - F.p) : 0.0L;
+    F.se_ols = (double)(std::sqrt(s2 * qr.inv_diag(1)) / hs);
+    double rho = (rss > 0) ? (double)(r01 / rss) : 0.0;
+    rho = std::max(-0.999, std::min(0.999, rho)); F.rho = rho;
+    F.se_ar1 = F.se_ols * std::sqrt((1 + rho) / (1 - rho));
+    {   // время корреляции остатков: первый лаг с АКФ < 1/e (не дальше n/4)
+        int lag_e = std::max(1, n / 4);
+        for (int lag = 1; lag <= n / 4 && rss > 0; ++lag) {
+            long double sl = 0; for (int k = lag; k < n; ++k) sl += r[k] * r[k - lag];
+            if (sl / rss < std::exp(-1.0L)) { lag_e = lag; break; }
+        }
+        F.acf_lag = lag_e;
+    }
+    {   // систематика окна: наклон без первой и без последней четверти записи (w фиксированы)
+        const double b1 = slope_fixed(t, y, ws, (size_t)(n / 4), (size_t)n), b2 = slope_fixed(t, y, ws, 0, (size_t)(n - n / 4));
+        double sy = 0; bool any = false;
+        if (std::isfinite(b1)) { sy = std::max(sy, std::fabs(b1 - F.b)); any = true; }
+        if (std::isfinite(b2)) { sy = std::max(sy, std::fabs(b2 - F.b)); any = true; }
+        F.se_sys = any ? sy : NaN;
+    }
+    if (nboot > 0) {   // блочный бутстрэп остатков, ω фиксированы (QR переиспользуется); блок = 2 времени корреляции
+        int L = std::max((int)std::ceil(std::cbrt((double)n)), 2 * F.acf_lag);
+        L = std::max(1, std::min(L, n / 4));
+        F.boot_L = L; F.n_boot = nboot;
+        std::mt19937_64 rng(20261129ULL);
+        std::vector<long double> yhat(n), ys(n), cs, rs;
+        for (int k = 0; k < n; ++k) yhat[k] = y[k] - r[k];
+        long double sb = 0, sbb = 0;
+        for (int bi = 0; bi < nboot; ++bi) {
+            int filled = 0;
+            while (filled < n) {
+                const int s0 = (int)(rng() % (uint64_t)(n - L + 1));
+                for (int q = 0; q < L && filled < n; ++q, ++filled) ys[filled] = yhat[filled] + r[s0 + q];
+            }
+            qr.solve(ys, cs, rs);
+            const long double bb = cs[1] / hs;
+            sb += bb; sbb += bb * bb;
+        }
+        const long double mb = sb / nboot;
+        F.se_boot = (nboot > 1) ? (double)std::sqrt(std::max((long double)0, (sbb - nboot * mb * mb) / (nboot - 1))) : NaN;
+    }
+    F.ok = true;
+    return F;
+}
+// periods.csv -> заголовок и столбцы (NaN/«nan» читаются как NaN)
+static bool read_periods_csv(const fs::path& p, std::vector<std::string>& head, std::vector<std::vector<double>>& cols) {
+    std::ifstream in(p.string());
+    std::string line;
+    if (!in || !std::getline(in, line)) return false;
+    head.clear();
+    { std::istringstream ss(line); std::string h; while (std::getline(ss, h, ',')) head.push_back(trim(h)); }
+    cols.assign(head.size(), std::vector<double>());
+    std::vector<std::string> parts;
+    while (std::getline(in, line)) {
+        if (line.empty()) continue;
+        parts.clear();
+        std::istringstream ss(line); std::string v;
+        while (std::getline(ss, v, ',')) parts.push_back(v);
+        if (parts.size() != head.size()) continue;
+        for (size_t j = 0; j < parts.size(); ++j) cols[j].push_back(std::strtod(parts[j].c_str(), nullptr));
+    }
+    return true;
+}
+
 static const char CK_MAGIC[8] = {'M', 'D', 'C', 'K', 'P', 'T', '0', '1'};
 
 static void write_checkpoint(const fs::path& path, const std::string& sig, RunState& R,
                              const MenDriveSim& sim, FILE* fper, FILE* fts,
-                             GapState* gs = nullptr, FILE* fpul = nullptr) {
+                             GapState* gs = nullptr, FILE* fpul = nullptr, const UFState* ufs = nullptr) {
     if (fper) { fflush(fper); R.per_bytes = (uint64_t)ftell(fper); }
     if (fts)  { fflush(fts);  R.ts_bytes = (uint64_t)ftell(fts); }
     if (gs && fpul) { fflush(fpul); gs->pul_bytes = (uint64_t)ftell(fpul); }   // PULSE
@@ -601,6 +887,7 @@ static void write_checkpoint(const fs::path& path, const std::string& sig, RunSt
               && fwrite(sig.data(), 1, sig.size(), f) == sig.size() && ck_write_pod(f, R.omega)
               && save_run(f, R) && sim.save_state(f);
     if (ok && gs) ok = save_gap(f, *gs);   // GAP: блок в конце (старые версии его не читают)
+    if (ok && gs && ufs) ok = save_uf(f, *ufs);   // USERFORCE: блок 'UFRC' после 'GAPD' (только при user_force=1)
     ok = (fclose(f) == 0) && ok;
     if (!ok) { fprintf(stderr, "ВНИМАНИЕ: ошибка записи чекпойнта (диск полон?)\n"); return; }
     std::error_code ec;
@@ -961,8 +1248,8 @@ static int real_main(int argc, char** argv) {
     auto elapsed = [&]() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count(); };
 
     // ---------- главная модель и оценка памяти ----------
-    auto sim = make_sim(cfg, threads);
-    const double dt = (double)sim->dt;
+    auto sim = make_sim(cfg, threads, cfg.d("omega0"));   // SYNC: при period_sync=1 и omega0>0 -- dt = T/spp
+    double dt = (double)sim->dt;                           // SYNC: может быть пересчитан после скана (см. ниже)
     const int probe_idx = (int)cfg.i("probe_idx");
     if (probe_idx < 0 || probe_idx >= sim->n_fer)
         throw std::runtime_error("probe_idx=" + std::to_string(probe_idx) + " вне [0, n_fer=" + std::to_string(sim->n_fer) + ")");
@@ -975,6 +1262,17 @@ static int real_main(int argc, char** argv) {
     const int tcorr = tensor_code(cfg);
     const bool pulse_on = cfg.i("src_cycles") > 0;
     const bool gap_any = gap_on || pulse_on;
+    // USERFORCE
+    const bool uf_on = cfg.i("user_force") != 0;
+    const long double uf_s = (long double)cfg.d("user_force_jm_sign");
+    const int uf_inc = (int)cfg.i("user_force_include_jump");
+    const int uf_jt = jump_tensor_code(cfg);
+    ramp_code(cfg);
+    if (uf_on && !(uf_s == 1 || uf_s == -1)) throw std::runtime_error("user_force_jm_sign: 1 | -1");
+    if (uf_on && uf_inc != 0 && uf_inc != 1) throw std::runtime_error("user_force_include_jump: 0 | 1");
+    if (cfg.i("period_sync") != 0 && cfg.i("period_sync") != 1) throw std::runtime_error("period_sync: 0 | 1");
+    if (cfg.i("gap_fit_nharm") < 0 || cfg.i("gap_fit_nharm") > 3) throw std::runtime_error("gap_fit_nharm: 0..3");
+    if (cfg.i("gap_fit_boot") < 0) throw std::runtime_error("gap_fit_boot >= 0");
     if (sim->wf_custom)
         printf("[wave] src_waveform=%s%s, src_norm=%s, scale=%.6g -> rms=%.6g, peak=%.6g, mean=%.2e, src_edge=%g\n",
                cfg.s("src_waveform").c_str(), cfg.i("src_time_reverse") ? " (src_time_reverse=1)" : "",
@@ -1004,6 +1302,7 @@ static int real_main(int argc, char** argv) {
     const fs::path ck_path = out_dir / "checkpoint.bin";
     RunState R;
     GapState gs;   // GAP/PULSE
+    UFState ufs;   // USERFORCE
     double omega_res = NaN;
     FILE* ckf = nullptr;
     if (resume && fs::exists(ck_path)) {
@@ -1049,6 +1348,29 @@ static int real_main(int argc, char** argv) {
     }
 
     // ---------- план длинного прогона ----------
+    // SYNC: целое число шагов на период для найденной/заданной частоты (README §13.1)
+    if (cfg.i("period_sync") != 0) {
+        if (!(std::fabs(omega_res - cfg.d("omega0")) == 0.0)) { sim = make_sim(cfg, threads, omega_res); }
+        dt = (double)sim->dt;
+        const double T_ = 2 * M_PI / omega_res, dx_ = (double)sim->dx;
+        printf("[sync] period_sync=1: dt=%.17g (dt_frac*dx=%.17g), T/dt=%.12f -> ровно %.0f шагов на период\n",
+               dt, cfg.d("dt_frac") * dx_, T_ / dt, std::nearbyint(T_ / dt));
+    } else {
+        const double T_ = 2 * M_PI / omega_res, sppd = std::nearbyint(T_ / dt);
+        if (gap_on && std::fabs(T_ / dt - sppd) > 1e-6)
+            printf("[sync] ВНИМАНИЕ: T/dt=%.6f не целое -> период записи spp*dt != T, стробоскопический алиасинг 2*omega0 "
+                   "с частотой %.4e (период %.0f периодов накачки) в G_gap, W_field, D_T; лечение: period_sync=1 (README §13.1)\n",
+                   T_ / dt, 2 * omega_res * std::fabs(sppd * dt - T_) / (sppd * dt),
+                   (std::fabs(sppd * dt - T_) > 0) ? (2 * M_PI / (2 * omega_res * std::fabs(sppd * dt - T_) / (sppd * dt))) / (sppd * dt) : 0.0);
+    }
+    if (uf_on) {   // USERFORCE
+        sim->uf_setup(uf_jt);
+        printf("[uf] user_force=1: вариант Б, знак j_m x D: %s, include_jump=%d, jump_tensor=%s; области: левая H[0,%d), правая H[%d,%d); "
+               "грани E-узлы %d (x=%.6g), %d (x=%.6g)%s\n", uf_s > 0 ? "«−»" : "«+»", uf_inc, cfg.s("user_force_jump_tensor").c_str(),
+               sim->gap_iL, sim->gap_iR, sim->N, sim->uf_fL, sim->uf_fL >= 0 ? (double)sim->xA[sim->uf_fL] : NaN,
+               sim->uf_fR, sim->uf_fR >= 0 ? (double)sim->xA[sim->uf_fR] : NaN,
+               sim->gap_exact ? "" : "; ВНИМАНИЕ: gap_exact=0 -> R_M не обязан быть ~0");
+    }
     plan_run(cfg, omega_res, dt, R);
     const std::string sig = cfg.signature();
     const bool binary_ts = cfg.s("ts_format") == "bin";
@@ -1062,10 +1384,15 @@ static int real_main(int argc, char** argv) {
         const RunState planned = R;
         bool ok = load_run(ckf, R) && sim->load_state(ckf);
         const bool gap_ck = ok && load_gap(ckf, gs);   // GAP: блок есть только в чекпойнтах новой версии
+        const bool uf_ck = gap_ck && uf_on && load_uf(ckf, ufs);   // USERFORCE: блок 'UFRC' после 'GAPD'
         fclose(ckf); ckf = nullptr;
         if (ok && !gap_ck) {
             gs = GapState();
             if (gap_any) printf("[resume] GAP: чекпойнт без GAP-блока -> текущий период/окно/цикл диагностики = NaN\n");
+        }
+        if (ok && uf_on && !uf_ck) {
+            ufs = UFState();
+            printf("[resume] USERFORCE: чекпойнт без блока UFRC -> текущий период/окно user_force = NaN\n");
         }
         if (!ok || R.nsteps != planned.nsteps || R.spp != planned.spp || R.n_use != planned.n_use)
             throw std::runtime_error("чекпойнт не соответствует конфигурации/версии программы");
@@ -1084,8 +1411,8 @@ static int real_main(int argc, char** argv) {
                (double)R.n_done / (double)R.spp);
     } else {
         fper = fopen(per_path.string().c_str(), "wb");
-        if (fper) fprintf(fper, "block,t_end,dTxx,P,P_src,Pdiss,P_num,Hn_min,Hn_max,W_field,cum_dTxx_over_P,cum_dTxx_over_Psrc%s\n",
-                          gap_on ? GAP_COLS : "");   // GAP: доп. столбцы только при gap_diag=1
+        if (fper) fprintf(fper, "block,t_end,dTxx,P,P_src,Pdiss,P_num,Hn_min,Hn_max,W_field,cum_dTxx_over_P,cum_dTxx_over_Psrc%s%s\n",
+                          gap_on ? GAP_COLS : "", uf_on ? UF_COLS : "");   // GAP: при gap_diag=1; USERFORCE: при user_force=1
         if (pulse_on) { fpul = fopen(pul_path.string().c_str(), "wb"); if (fpul) fprintf(fpul, "%s\n", PUL_COLS); }
         if (ts_every > 0) {
             fts = fopen(ts_path.string().c_str(), "wb");
@@ -1160,7 +1487,30 @@ static int real_main(int argc, char** argv) {
                 }
             }
         }
+        // USERFORCE: M^{n+1/2} и импульсы тел G_L, G_R до шага (на начале периода/окна)
+        if (uf_on) {
+            long double g0L = 0, g0g = 0, g0R = 0;
+            sim->uf_pre(g0L, g0g, g0R);
+            if (n >= R.record_start && R.b_count == 0) {
+                ufs.Gb_blk0 = g0L + g0R; ufs.blk_valid = 1;
+                for (int q = 0; q < UF_NACC; ++q) ufs.b[q] = KahanL();
+            }
+            if (n == R.win_start) {
+                ufs.Gb_win0 = g0L + g0R; ufs.win_valid = 1;
+                for (int q = 0; q < UF_NACC; ++q) ufs.w[q] = KahanL();
+            }
+        }
         const double P_step = (double)sim->step_once(R.omega, amp, ramp, R.T);
+        long double ufv[UF_NACC] = {0};          // USERFORCE: вклады этого шага
+        long double ufG1L = 0, ufG1g = 0, ufG1R = 0;
+        if (uf_on) {
+            UFSide uL, uR;
+            sim->uf_post(uL, uR, ufG1L, ufG1g, ufG1R);
+            uf_combine(uL, uR, uf_s, uf_inc, ufv);
+            const long double TR = sim->gap_flux(sim->gap_iR), TL = sim->gap_flux(sim->gap_iL);
+            ufv[UF_DT] = TR - TL;
+            ufv[UF_SC] = std::fabs(ufv[UF_ML]) + std::fabs(ufv[UF_MR]) + std::fabs(TR) + std::fabs(TL);
+        }
         // GAP: поток импульса через границы зазора за этот шаг (точное дискретное T^Y, README §12.2)
         long double gT = 0, gTc = 0, gS = 0;
         if (gap_any) {
@@ -1213,12 +1563,14 @@ static int real_main(int argc, char** argv) {
                 R.w_Pe.add((double)pe_l); R.w_Pm.add((double)pm_l); R.w_Pmag.add((double)pmag_l); R.w_Pnum.add(Pnum);
                 R.w_count++;
                 if (gap_on) { gs.w_DT.add(gT); gs.w_DTc.add(gTc); gs.w_sc.add(gS); }   // GAP
+                if (uf_on) for (int q = 0; q < UF_NACC; ++q) ufs.w[q].add(ufv[q]);   // USERFORCE
                 R.w_Hmin = std::min(R.w_Hmin, pv.Hn); R.w_Hmax = std::max(R.w_Hmax, pv.Hn);
             }
             // блок = период записи
             R.b_dTxx.add(dTxx); R.b_P.add(P); R.b_Psrc.add(Psrc); R.b_Pdiss.add(Pdiss); R.b_Pnum.add(Pnum);
             R.b_Hmin = std::min(R.b_Hmin, pv.Hn); R.b_Hmax = std::max(R.b_Hmax, pv.Hn);
             if (gap_on) { gs.b_DT.add(gT); gs.b_DTc.add(gTc); gs.b_sc.add(gS); }   // GAP
+            if (uf_on) for (int q = 0; q < UF_NACC; ++q) ufs.b[q].add(ufv[q]);    // USERFORCE
             if (++R.b_count == R.spp) {
                 const double sp = (double)R.spp;
                 const double mF = R.b_dTxx.s / sp, mP = R.b_P.s / sp, mPs = R.b_Psrc.s / sp;
@@ -1240,6 +1592,19 @@ static int real_main(int argc, char** argv) {
                     for (int q = 0; q < 9; ++q) fprintf(fper, ",%.10e", (v || q == 8) ? gv[q] : NaN);
                     if (v) { gs.Rrel_max = std::max(gs.Rrel_max, Rrel); last_gap[0] = gv[0]; last_gap[1] = gv[3]; }
                     gs.blk_valid = 0;
+                }
+                if (uf_on) {   // USERFORCE: средние за период; R_M = F_M_sum - D_T + d(G_L+G_R)/dt (точное тождество: 0)
+                    const long double tau = (long double)R.spp * sim->dt;
+                    const bool v = ufs.blk_valid != 0;
+                    long double o[17];
+                    for (int q = 0; q < UF_DT; ++q) o[q] = ufs.b[q].s / sp;
+                    const long double DTf = ufs.b[UF_DT].s / sp, dGb = ((ufG1L + ufG1R) - ufs.Gb_blk0) / tau;
+                    const long double RM = o[UF_MS] - DTf + dGb, scl = ufs.b[UF_SC].s / sp;
+                    o[11] = DTf; o[12] = dGb; o[13] = RM; o[14] = (scl > 0) ? std::fabs(RM) / scl : 0.0L;
+                    o[15] = ufG1L; o[16] = ufG1R;
+                    for (int q = 0; q < 17; ++q) fprintf(fper, ",%.10e", (v || q >= 15) ? (double)o[q] : NaN);
+                    if (v) ufs.Rrel_max = std::max(ufs.Rrel_max, o[14]);
+                    ufs.blk_valid = 0;
                 }
                 fputc('\n', fper);
                 last_blk[0] = mF; last_blk[1] = mPs; last_blk[2] = R.b_Pdiss.s / sp; last_blk[3] = R.b_Pnum.s / sp;
@@ -1306,7 +1671,7 @@ static int real_main(int argc, char** argv) {
         if (g_stop || (boundary && (R.n_done % ck_steps == 0 || elapsed() - last_ck >= ck_sec))) {
             const double el = elapsed();
             R.wall_prev += el - last_ck; last_ck = el;
-            write_checkpoint(ck_path, sig, R, *sim, fper, fts, &gs, fpul);
+            write_checkpoint(ck_path, sig, R, *sim, fper, fts, &gs, fpul, uf_on ? &ufs : nullptr);
             fx.save();   // FIELDS
             if (g_stop) {
                 printf("[run] остановлено на шаге %" PRId64 ", чекпойнт записан. Продолжить: тот же запуск + --resume\n", R.n_done);
@@ -1317,7 +1682,7 @@ static int real_main(int argc, char** argv) {
         }
     }
     { const double el = elapsed(); R.wall_prev += el - last_ck; last_ck = el; }
-    write_checkpoint(ck_path, sig, R, *sim, fper, fts, &gs, fpul);
+    write_checkpoint(ck_path, sig, R, *sim, fper, fts, &gs, fpul, uf_on ? &ufs : nullptr);
     fx.save();   // FIELDS
     fclose(fper); if (fts) fclose(fts); if (fpul) fclose(fpul);
     fx.finish(*sim, out_dir);   // FIELDS: fields_harm_n*.csv
@@ -1427,6 +1792,13 @@ static int real_main(int argc, char** argv) {
         both("D_T_corr_avg=%.10e\nD_g_corr_avg=%.10e\nR_corr_avg=%.10e\n", (double)DTc, (double)Dgc, (double)(DTc - Dgc));
         both("# Н/кВт = 1e5*F/(c*P_src), c=2.99792458e10 (не зависит от length_unit_cm, area_cm2; force_per_kW* выше верны лишь при time_unit_s=1/c)\n");
         both("force_per_kW_src_c=%.10e\nD_T_force_per_kW_src_c=%.10e\n", fkw_c, fkw_DT);
+        {   // SYNC/FIT: стробоскопический алиасинг 2*omega0 при spp*dt != T (README §13.1)
+            const double tau_b = (double)R.spp * dt_d, blkT = tau_b - R.T;
+            const double w_al = 2 * R.omega * std::fabs(blkT) / tau_b;
+            both("# SYNC: T/dt, spp*dt-T и частота стробоскопического алиасинга 2*omega0 (медленная «мода» G_gap/W_field/D_T)\n");
+            both("T_over_dt=%.12f\nblock_minus_T=%.10e\nomega_alias_2w0=%.10e\nT_alias_periods=%.10e\n", R.T / dt_d, blkT, w_al,
+                 (w_al > 0) ? 2 * M_PI / w_al / tau_b : std::numeric_limits<double>::infinity());
+        }
         printf("[main] GAP: D_T=%.4e D_g=%.4e R=%.3e |R|/|D_T|=%.2e |R|/scale=%.2e; dTxx(старый)-D_T=%.3e; Н/кВт(с c)=%.4e\n",
                (double)DT, (double)Dg, (double)Rg, (double)(std::fabs(Rg) / std::fabs(DT)), (double)(std::fabs(Rg) / sc),
                (double)(dTxx_avg - DT), fkw_c);
@@ -1448,6 +1820,96 @@ static int real_main(int argc, char** argv) {
         both("pulse_impulse_total_all_cycles=%.10e\npulse_impulse_old_total_all_cycles=%.10e\npulse_dG_total_all_cycles=%.10e\n",
              (double)gs.cum_imp.s, (double)gs.cum_imp_old.s, (double)gs.cum_dG.s);
         both("pulse_N_s_per_kJ=%.10e\npulse_N_s_per_kJ_old=%.10e\n", nskj, nskj_old);
+    }
+    auto kW = [&](double F) { return (std::fabs(Psrc_avg) > 1e-300) ? (double)(1e5L * F / (C_LIGHT * Psrc_avg)) : NaN; };
+    if (uf_on) {   // USERFORCE: средние по окну (last_frac), README §13.4
+        const long double wn = (long double)R.w_count;
+        const bool v = ufs.win_valid != 0 && R.w_count > 0;
+        long double gL = 0, gg = 0, gR = 0;
+        sim->uf_pre(gL, gg, gR);                       // импульсы по конечному состоянию (E^{n+1}, H^{n+3/2})
+        const long double tau = wn * sim->dt;
+        double avg[UF_NACC];
+        for (int q = 0; q < UF_NACC; ++q) avg[q] = v ? (double)(ufs.w[q].s / wn) : NaN;
+        const double dGb = v ? (double)(((gL + gR) - ufs.Gb_win0) / tau) : NaN;
+        const double RM = avg[UF_MS] - avg[UF_DT] + dGb;
+        both("# USERFORCE: сила по (32.1*), вариант Б (eps, mu вещественные; j_e = sigma_e E + j_src, j_m = sigma_m H + j_src отдельно), README §13.4\n");
+        both("#   F_user = (1/c) j_e x B - s (1/c) j_m x D + (1/c) dP/dt x B - (1/c) dM/dt x D - (E^2 grad eps + H^2 grad mu)/8pi [+ F_jump_vac]\n");
+        both("#   F_M (Минковский) = то же без f_dyn и со знаком s=+1; тождество: F_M_sum = D_T_flux - d(G_L+G_R)/dt (R_M -> 0)\n");
+        both("user_force_jm_sign=%g\nuser_force_include_jump=%d\nuser_force_jump_tensor=%s\nramp_shape=%s\nperiod_sync=%d\n",
+             (double)uf_s, uf_inc, cfg.s("user_force_jump_tensor").c_str(), cfg.s("ramp_shape").c_str(), (int)cfg.i("period_sync"));
+        for (int q = 0; q < UF_SC; ++q) both("%s_avg=%.10e\n", UF_NAMES[q], avg[q]);
+        both("dGb_dt_window=%.10e\nR_M_window=%.10e\nR_M_rel_max_period=%.10e\n", dGb, RM, (double)ufs.Rrel_max);
+        for (int q = 0; q < UF_SC; ++q) both("%s_N_per_kW=%.10e\n", UF_NAMES[q], kW(avg[q]));
+        both("hyst_fraction=%.10e\nP_num_over_P_src=%.10e\n", (std::fabs(Psrc_avg) > 1e-300) ? Pmag_avg / Psrc_avg : NaN,
+             (std::fabs(Psrc_avg) > 1e-300) ? Pnum_avg / Psrc_avg : NaN);
+        printf("[main] USERFORCE: F_user_sum=%.4e (%.3e Н/кВт), F_user_dyn=%.4e, F_user_faces=%.4e, F_M_sum=%.4e, R_M=%.2e, "
+               "max|R_M|/scale=%.2e\n", avg[UF_US], kW(avg[UF_US]), avg[UF_DYN], avg[UF_FACES], avg[UF_MS], RM, (double)ufs.Rrel_max);
+    }
+    if (cfg.i("gap_fit_slow") != 0) {   // FIT: медленная мода и постоянная составляющая (README §13.3)
+        std::vector<std::string> head; std::vector<std::vector<double>> cols;
+        const int nharm = (int)cfg.i("gap_fit_nharm"), nboot = (int)cfg.i("gap_fit_boot");
+        const double tau_b = (double)R.spp * dt_d;
+        const double w_al = 2 * R.omega * std::fabs(tau_b - R.T) / tau_b;
+        both("# FIT: G(t) = a + b t + sum_j (A_j cos w_j t + B_j sin w_j t) по periods.csv; D_const = -b; для F_*: int F dt = a + F_const t + ...\n");
+        both("#   ошибка: max(AR(1): МНК*sqrt((1+rho)/(1-rho)), блочный бутстрэп остатков, систематика окна _sys); omega_alias_2w0 = 2 omega0 |spp dt - T|/(spp dt)\n");
+        if (!read_periods_csv(per_path, head, cols)) {
+            both("fit_ok=0\n");
+        } else {
+            auto col = [&](const char* nm) -> int { for (size_t j = 0; j < head.size(); ++j) if (head[j] == nm) return (int)j; return -1; };
+            const int it = col("t_end"), ig = col("G_gap");
+            std::vector<double> w_slow;
+            if (it >= 0 && ig >= 0) {
+                std::vector<long double> tt, yy;
+                for (size_t k = 0; k < cols[it].size(); ++k)
+                    if (std::isfinite(cols[it][k]) && std::isfinite(cols[ig][k])) { tt.push_back(cols[it][k]); yy.push_back(cols[ig][k]); }
+                const SlowFit F = slow_fit(tt, yy, nharm, std::vector<double>(), tau_b, nboot);
+                both("fit_ok=%d\nfit_rows=%d\nfit_t_span=%.10e\n", (int)F.ok, F.n, F.t_span);
+                if (F.ok) {
+                    w_slow = F.w;
+                    for (size_t j = 0; j < F.w.size(); ++j) {
+                        const std::string sfx = (j == 0) ? "" : ("_" + std::to_string(j + 1));
+                        both("omega_slow%s=%.10e\nT_slow%s=%.10e\nT_slow_periods%s=%.10e\nA_slow%s=%.10e\n", sfx.c_str(), F.w[j],
+                             sfx.c_str(), 2 * M_PI / F.w[j], sfx.c_str(), 2 * M_PI / F.w[j] / tau_b, sfx.c_str(), F.amp[j]);
+                    }
+                    const int is_alias = (!F.w.empty() && w_al > 0 && std::fabs(F.w[0] / w_al - 1) < 1e-3) ? 1 : 0;
+                    both("omega_alias_2w0=%.10e\nslow_is_alias_2w0=%d\n", w_al, is_alias);
+                    both("D_const=%.10e\nD_const_err=%.10e\nD_const_err_ols=%.10e\nD_const_err_ar1=%.10e\nD_const_err_boot=%.10e\n"
+                         "D_const_err_sys=%.10e\n", -F.b, F.err(), F.se_ols, F.se_ar1, F.se_boot, F.se_sys);
+                    both("fit_resid_rms=%.10e\nfit_resid_max=%.10e\nfit_rho1=%.6f\nfit_acf_lag=%d\nfit_boot_block=%d\nfit_boot_n=%d\n",
+                         F.rms, F.maxres, F.rho, F.acf_lag, F.boot_L, F.n_boot);
+                    both("D_const_N_per_kW=%.10e\nD_const_err_N_per_kW=%.10e\n", kW(-F.b), kW(F.err()));
+                    printf("[main] FIT: omega_slow=%.6e (алиас 2w0: %.6e, %s), T_slow=%.4g периодов, A_slow=%.4e; D_const=%.4e +- %.2e "
+                           "(%.3e +- %.2e Н/кВт)\n", F.w.empty() ? NaN : F.w[0], w_al, is_alias ? "совпадает" : "НЕ совпадает",
+                           F.w.empty() ? NaN : 2 * M_PI / F.w[0] / tau_b, F.amp.empty() ? NaN : F.amp[0], -F.b, F.err(),
+                           kW(-F.b), kW(F.err()));
+                }
+            } else {
+                both("fit_ok=0\n# FIT: нет столбца G_gap (gap_diag=0) -> D_const не определён; частота ищется по int F_user_sum dt\n");
+            }
+            static const char* FCOLS[] = {"F_user_sum", "F_user_left", "F_user_ferrite", "F_user_right", "F_user_faces",
+                                          "F_user_dyn", "F_jump_vac", "F_M_sum", "D_T"};
+            for (const char* nm : FCOLS) {
+                const int jf = col(nm);
+                if (it < 0 || jf < 0) continue;
+                std::vector<long double> tt, yy;
+                long double I = 0, tprev = NaN;
+                for (size_t k = 0; k < cols[it].size(); ++k) {
+                    const double tk = cols[it][k], Fk = cols[jf][k];
+                    if (!std::isfinite(tk) || !std::isfinite(Fk)) continue;
+                    // шаг интеграла = tau (длина периода записи); фактическая разность t -- только при пропуске строк
+                    const long double dtk = std::isfinite((double)tprev) ? (long double)tk - tprev : (long double)tau_b;
+                    I += (long double)Fk * ((std::fabs((double)(dtk - tau_b)) < 0.5 * tau_b) ? (long double)tau_b : dtk);
+                    tprev = tk;
+                    tt.push_back(tk); yy.push_back(I);
+                }
+                const SlowFit F = slow_fit(tt, yy, w_slow.empty() ? nharm : 0, w_slow, tau_b, nboot);
+                if (w_slow.empty() && F.ok) w_slow = F.w;
+                both("%s_const=%.10e\n%s_const_err=%.10e\n%s_const_N_per_kW=%.10e\n%s_const_err_N_per_kW=%.10e\n",
+                     nm, F.ok ? F.b : NaN, nm, F.ok ? F.err() : NaN, nm, F.ok ? kW(F.b) : NaN, nm, F.ok ? kW(F.err()) : NaN);
+                if (!std::strcmp(nm, "F_user_sum") && F.ok)
+                    printf("[main] FIT: F_user_sum_const=%.4e +- %.2e (%.3e +- %.2e Н/кВт)\n", F.b, F.err(), kW(F.b), kW(F.err()));
+            }
+        }
     }
     both("wall_time_s=%.1f\npeak_rss_mb=%.1f\n", total_wall, peak_rss_mb());
     if (fsum) fclose(fsum);

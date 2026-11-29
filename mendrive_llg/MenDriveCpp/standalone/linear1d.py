@@ -419,6 +419,65 @@ def analytic_for_run(out_dir, n_points=2001, outer='pec', path=None):
     return path
 
 
+
+# ------------------------------------------------------------------------------------------
+# MODES: собственные частоты резонатора той же 1D-геометрии (README §13.1)
+# ------------------------------------------------------------------------------------------
+def _cavity_matrix(omega, a, h_l, h_r, pol='TE', sigma_e_left=3.0, sigma_e_ferrite=0.0, eps_left=1.0,
+                   eps_ferrite=1.0, mu_ferrite_yy=1.0, mu_ferrite_zz=1.0, sigma_m_ferrite=0.0):
+    """Однородная система (без источника) для слоёв [-(a+h_l), -a], [-a, a], [a, a+h_r] с PEC (E = 0) на краях.
+    det = 0 <=> omega -- собственная (комплексная, exp(-i omega t), Im omega < 0 -- затухание) частота."""
+    layers = [Layer(-(a + h_l), -a, eps_left, sigma_e_left, 1.0, 1.0, 0.0), Layer(-a, a),
+              Layer(a, a + h_r, eps_ferrite, sigma_e_ferrite, mu_ferrite_yy, mu_ferrite_zz, sigma_m_ferrite)]
+    info = []
+    for L in layers:
+        A, epsp, mup = _A_matrix(pol, omega, L)
+        K = cmath.sqrt(omega ** 2 * epsp * mup)
+        lam = 1j * K
+        info.append((L, K, np.array([A[0, 1], lam], dtype=complex), np.array([A[0, 1], -lam], dtype=complex)))
+
+    def basis(il, x):
+        L, K, vp, vm = info[il]
+        return np.stack([vp * np.exp(1j * K * (x - L.x0)), vm * np.exp(-1j * K * (x - L.x1))], axis=-1)
+    M = np.zeros((6, 6), dtype=complex)
+    M[0, 0:2] = basis(0, layers[0].x0)[0]
+    row = 1
+    for il, xb in ((0, -a), (1, a)):
+        Bl = basis(il, xb); Br = basis(il + 1, xb)
+        for ci in (0, 1):
+            M[row, 2 * il:2 * il + 2] = Bl[ci]; M[row, 2 * il + 2:2 * il + 4] = -Br[ci]; row += 1
+    M[5, 4:6] = basis(2, layers[2].x1)[0]
+    return M
+
+
+def cavity_modes(a=0.2, h_l=0.2, h_r=0.2, pol='TE', re_range=(0.05, 12.0), im_range=(-8.0, -1e-3), n_re=48, n_im=10,
+                 **mat):
+    """Комплексные собственные частоты (Re > 0) метод Ньютона по det из сетки начальных точек.
+    Возвращает список (omega, Q), Q = Re omega / (2 |Im omega|), по возрастанию Re omega."""
+    def f(w):
+        return np.linalg.det(_cavity_matrix(w, a, h_l, h_r, pol, **mat))
+    roots = []
+    for wr in np.linspace(re_range[0], re_range[1], n_re):
+        for wi in np.linspace(im_range[0], im_range[1], n_im):
+            w = complex(wr, wi); ok = False
+            for _ in range(60):
+                h = 1e-7 * max(1.0, abs(w))
+                fw = f(w); d = (f(w + h) - f(w - h)) / (2 * h)
+                if d == 0 or not np.isfinite(fw):
+                    break
+                step = fw / d
+                w = w - step
+                if abs(step) < 1e-12 * max(1.0, abs(w)):
+                    ok = True; break
+            if ok and w.real > 1e-6 and w.imag < 0 and all(abs(w - r) > 1e-6 * max(1, abs(w)) for r in roots):
+                M = _cavity_matrix(w, a, h_l, h_r, pol, **mat)
+                s = np.linalg.svd(M, compute_uv=False)
+                if s[-1] < 1e-8 * s[0]:
+                    roots.append(w)
+    roots.sort(key=lambda z: z.real)
+    return [(w, w.real / (2 * abs(w.imag))) for w in roots]
+
+
 if __name__ == '__main__':
     import argparse
     ap = argparse.ArgumentParser(description='Точный линейный 1D-профиль для прогона ./mendrive (CSV сравнения)')

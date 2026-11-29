@@ -273,6 +273,7 @@ def plot_matched_branch_results(results, branch_points,
                                 param_name,
                                 figdir, figfilename,
                                 branch_id,
+                                use_K_params = False,
                                 language='ru'):
     """
     Построение графиков для конкретной сопоставленной ветви решения.
@@ -2985,7 +2986,7 @@ def report_branch_results(results,
         language=language)
 
     # Построить отчёт по полям для конкретной ветви
-    # plot_field_report_for_branch(results, param_name, branch_id=branch_id,
+    # plot_field_report_for_branch(results, param_name=param_name, branch_id=branch_id,
     #     base_digit_values=base_digit_values,
     #     figdir=figdir,
     #     figfilename=f"branch{branch_id}_fields.png",
@@ -2993,30 +2994,30 @@ def report_branch_results(results,
     #     language=language, max_points_to_show=max_points_to_show)
 
     # Построить отчёт по тензору для конкретной ветви
-    plot_tensor_report_for_branch_2(results, param_name,
+    plot_tensor_report_for_branch_2(results, branch_points=branch_points, param_name=param_name,
         branch_id=branch_id, base_digit_values=base_digit_values,
         figdir=figdir,
         figfilename=f"branch{branch_id}_stress_tensor_components.png",
         stress_tensor_name = 'stress_tensor',
         language=language, max_points_to_show=max_points_to_show,
-        branch_points=branch_points, verbose=verbose)
+        verbose=verbose)
 
-    plot_tensor_report_for_branch(results, param_name,
+    plot_tensor_report_for_branch(results, branch_points=branch_points, param_name=param_name,
         base_digit_values=base_digit_values,
         figdir=figdir,
         figfilename=f"branch{branch_id}_stress_tensor_divergence.png", branch_id=branch_id,
         stress_tensor_name = 'stress_tensor',
         language=language, max_points_to_show=max_points_to_show,
-        branch_points=branch_points, verbose=verbose)
+        verbose=verbose)
 
-#     plot_tensor_report_for_branch_2(results, param_name,
+#     plot_tensor_report_for_branch_2(results, param_name=param_name,
 #         branch_id=branch_id, base_digit_values=base_digit_values,
 #         figdir=figdir,
 #         figfilename=f"branch{branch_id}_maxwell_tensor_components.png",
 #         stress_tensor_name = 'maxwell_stress_tensor',
 #         language=language, max_points_to_show=max_points_to_show)
 
-#     plot_tensor_report_for_branch(results, param_name,
+#     plot_tensor_report_for_branch(results, param_name=param_name,
 #         figdir=figdir,
 #         figfilename=f"branch{branch_id}_maxwell_tensor_divergence.png", branch_id=branch_id,
 #         base_digit_values=base_digit_values,

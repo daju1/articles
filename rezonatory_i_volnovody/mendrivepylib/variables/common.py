@@ -8,6 +8,10 @@ mu_r_xx_c = var('mu_r_xx_c')
 mu_r_yy_c = var('mu_r_yy_c')
 mu_r_zz_c = var('mu_r_zz_c')
 
+assume(mu_r_xx_c, 'complex')
+assume(mu_r_yy_c, 'complex')
+assume(mu_r_zz_c, 'complex')
+
 mu_l_xx_c = var('mu_l_xx_c')
 mu_l_yy_c = var('mu_l_yy_c')
 mu_l_zz_c = var('mu_l_zz_c')

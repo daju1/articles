@@ -25,6 +25,10 @@
 //                энергосогласованный неявный шаг Preisach (preisach_solver=exact: частичное переключение реле
 //                на пороге, невязка F_res = 0) и защита от деления на 0 в секущей dM/dH. По умолчанию
 //                (preisach_solver=cpp) арифметика прежняя бит-в-бит.
+//   // FIX-HC2: -- то же для Preisach2D (rows и bits; README §14.7): preisach_solver=exact -- точный корень
+//                неявного уравнения по лестнице порогов alpha_ij/beta_ij с частичным переключением реле
+//                (одна дробная доля fr_i на строку сетки, память O(n_grid) на ячейку); защита от 0/0 в секущей
+//                (только там, где прежний код давал NaN). По умолчанию (cpp) арифметика прежняя бит-в-бит.
 //
 // Этот файл можно:
 //   (а) включить в main.cpp (#include "mendrive_core.cpp") -- автономная программа;
@@ -133,6 +137,7 @@ struct ModeOptions {
     long double dt_override = 0.0;    // > 0: шаг по времени задан явно (period_sync=1: dt = T/spp, T/dt -- целое)
     // FIX-HC: решатель неявного шага Preisach (1D): 0 = прежний (демпф. секущая, n_newton итераций, реле целиком);
     //         1 = exact (точный корень монотонной F(H), частичное переключение реле на пороге, README §14)
+    //         FIX-HC2: действует и на Preisach2D (rows и bits, README §14.7)
     int preisach_solver = 0;
 };
 
@@ -717,6 +722,7 @@ struct PreisachEngine2D {
             M_new = eval(state, H_old, H_new, false);   // FIX/PERF: без копии состояния
             long double F = H_new - H_old + 4*M_PI*(M_new - M_old) + leak_coef*H_new + rhs_extra;
             long double dM_dH = (M_new - M_old) / (H_new - H_old + 1e-15);
+            if (dM_dH != dM_dH && M_new == M_old) dM_dH = 0.0L;   // FIX-HC2: 0/0 (H_new - H_old == -1e-15) -> NaN и blow-up; иначе как было
             long double denom = 1.0 + 4*M_PI*dM_dH + leak_coef;
             long double damping = 0.5;  // коэффициент демпфирования
             long double delta = F / denom;
@@ -726,6 +732,144 @@ struct PreisachEngine2D {
         }
         M_new = eval(state, H_old, H_new, true);
         H_new_out = H_new; M_new_out = M_new;
+    }
+
+    // ---------------- FIX-HC2: preisach_solver=exact (энергосогласованный неявный шаг) ----------------
+    // numpy-копия -- preisach_ref.Preisach2DFast.implicit_step_exact; построчная Python-копия -- tests/test_hyst_check.py.
+    // Состояние строки i: реле j < K[i] включены (+1), реле j = K[i] включено на долю fr[i] in [0, 1) (s = 2 fr - 1),
+    // реле j > K[i] выключены (-1). Такая структура («префикс + одно дробное реле») сохраняется: при подъёме поля
+    // частично включается первое выключенное реле строки, при спаде частично выключается последнее включённое
+    // (alpha_ij, beta_ij монотонны по j). Для PR2D_BITS то же состояние хранится битами (j < K_i) + fr.
+    // Уравнение шага: F(H) = (1 + leak) H - b + 4 pi (M(H) - M_old) = 0, b = H_old - rhs_extra; M(H) -- кусочно-
+    // постоянная лестница по порогам alpha_ij = hi_j + hc_i (подъём, H >= H_old) или beta_ij = hi_j - hc_i (спад),
+    // F монотонна. Кандидаты -- реле с порогом между H_old и b/(1 + leak) (O(n_grid): count_up/first_dn -- O(1)
+    // на строку); они обходятся в порядке возрастания alpha (подъём) или убывания beta (спад), при равных порогах --
+    // по возрастанию i. Если корень на скачке, реле на пороге переключается ЧАСТИЧНО: F = 0 до округления,
+    // P_num = 0. Стоимость шага O(n_grid + m log m), m -- число переключаемых за шаг реле.
+    struct ExCand { long double thr, dF, d; int i, j; };
+    void init_exact(int32_t* K, double* fr) const {   // реле с alpha <= 0 включены (как прежний 1-й шаг при H = 0)
+        for (int i = 0; i < n_grid; ++i) { K[i] = count_up(i, 0.0L); fr[i] = 0.0; }
+    }
+    long double M_exact(const int32_t* K, const double* fr) const {   // rows: M = scale sum_i w_hc (2 S_i - S_tot)
+        long double acc = 0.0;
+        for (int i = 0; i < n_grid; ++i) {
+            const int k = K[i];
+            long double s = S_hi[k];
+            if (k < n_grid && fr[i] != 0.0) s += (long double)fr[i] * w_hi[k];
+            acc += w_hc[i] * (2*s - S_tot);
+        }
+        return acc * scale;
+    }
+    void exact_core(int32_t* K, double* fr, long double H_old, long double rhs_extra, long double leak_coef,
+                    long double& H_out) const {
+        const long double a1 = 1.0L + leak_coef, b = H_old - rhs_extra;
+        const long double c8 = 8 * M_PI * scale;
+        long double H = b / a1;
+        const bool rising = (H >= H_old);
+        static thread_local std::vector<ExCand> cand;
+        cand.clear();
+        for (int i = 0; i < n_grid; ++i) {
+            if (rising) {
+                const int cu = count_up(i, H);
+                for (int j = K[i]; j < cu; ++j) {
+                    const long double d = (j == K[i]) ? 1.0L - (long double)fr[i] : 1.0L;   // доля «выключенного»
+                    if (!(d > 0)) continue;
+                    cand.push_back({hi_grid[j] + hc_grid[i], c8 * (w_hc[i] * w_hi[j]) * d, d, i, j});
+                }
+            } else {
+                const int fd = first_dn(i, H);
+                const int top = (fr[i] > 0) ? K[i] : K[i] - 1;
+                for (int j = top; j >= fd; --j) {
+                    const long double u = (j == K[i]) ? (long double)fr[i] : 1.0L;          // доля «включённого»
+                    if (!(u > 0)) continue;
+                    cand.push_back({hi_grid[j] - hc_grid[i], c8 * (w_hc[i] * w_hi[j]) * u, u, i, j});
+                }
+            }
+        }
+        if (rising) std::sort(cand.begin(), cand.end(), [](const ExCand& x, const ExCand& y) {
+                        return x.thr < y.thr || (x.thr == y.thr && x.i < y.i); });
+        else        std::sort(cand.begin(), cand.end(), [](const ExCand& x, const ExCand& y) {
+                        return x.thr > y.thr || (x.thr == y.thr && x.i < y.i); });
+        long double acc = 0.0L;
+        for (const ExCand& c : cand) {
+            if (rising) {
+                if (c.thr > H) break;
+                const long double Fm = a1 * c.thr - b + acc, Fp = Fm + c.dF;     // Fm <= 0
+                if (Fp >= 0) {                                                   // корень на скачке: частично
+                    const long double f = std::min(1.0L, std::max(0.0L, -Fm / c.dF));
+                    const long double fn = (long double)fr[c.i] + f * c.d;
+                    if (fn >= 1) { K[c.i] = c.j + 1; fr[c.i] = 0.0; } else { K[c.i] = c.j; fr[c.i] = (double)fn; }
+                    H = c.thr;
+                    break;
+                }
+                acc += c.dF; K[c.i] = c.j + 1; fr[c.i] = 0.0; H = (b - acc) / a1;
+            } else {
+                if (c.thr < H) break;
+                const long double Fm = a1 * c.thr - b - acc, Fp = Fm - c.dF;     // Fm >= 0
+                if (Fp <= 0) {
+                    const long double f = std::min(1.0L, std::max(0.0L, Fm / c.dF));
+                    const long double fn = c.d * (1.0L - f);
+                    if (fn >= 1) { K[c.i] = c.j + 1; fr[c.i] = 0.0; } else { K[c.i] = c.j; fr[c.i] = (double)fn; }
+                    H = c.thr;
+                    break;
+                }
+                acc += c.dF; K[c.i] = c.j; fr[c.i] = 0.0; H = (b + acc) / a1;
+            }
+        }
+        H_out = H;
+    }
+    // PR2D_ROWS
+    void implicit_step_exact(int32_t* K, double* fr, long double H_old, long double M_old, long double rhs_extra,
+                             long double leak_coef, long double& H_new_out, long double& M_new_out) const {
+        exact_core(K, fr, H_old, rhs_extra, leak_coef, H_new_out);
+        M_new_out = M_exact(K, fr);
+        (void)M_old;
+    }
+    // PR2D_BITS: то же состояние битами; K_i = число ведущих единиц строки, M -- суммой в порядке k = i*n_grid + j
+    void bits_to_rows(const uint64_t* st, int32_t* K) const {
+        for (int i = 0; i < n_grid; ++i) {
+            const int64_t k0 = (int64_t)i * n_grid;
+            int g = 0;
+            while (g < n_grid && get_bit(st, k0 + g)) ++g;
+            K[i] = g;
+        }
+    }
+    void rows_to_bits(const int32_t* K, uint64_t* st) const {
+        for (int i = 0; i < n_grid; ++i) {
+            const int64_t k0 = (int64_t)i * n_grid;
+            for (int j = 0; j < n_grid; ++j) set_bit(st, k0 + j, j < K[i]);
+        }
+    }
+    long double M_exact_bits(const uint64_t* st, const double* fr) const {
+        long double M = 0.0;
+        int64_t k = 0;
+        for (int i = 0; i < n_grid; ++i) {
+            const long double wh = w_hc[i];
+            bool first_off = true;
+            for (int j = 0; j < n_grid; ++j, ++k) {
+                long double s = get_bit(st, k) ? 1.0L : -1.0L;
+                if (s < 0 && first_off) { first_off = false; if (fr[i] != 0.0) s = 2.0L * (long double)fr[i] - 1.0L; }
+                long double w = wh * w_hi[j];
+                w = w * scale;
+                M += w * s;
+            }
+        }
+        return M;
+    }
+    void init_exact(uint64_t* st, double* fr) const {
+        std::vector<int32_t> K(n_grid);
+        init_exact(K.data(), fr);
+        rows_to_bits(K.data(), st);
+    }
+    void implicit_step_exact(uint64_t* st, double* fr, long double H_old, long double M_old, long double rhs_extra,
+                             long double leak_coef, long double& H_new_out, long double& M_new_out) const {
+        static thread_local std::vector<int32_t> K;
+        K.resize(n_grid);
+        bits_to_rows(st, K.data());
+        exact_core(K.data(), fr, H_old, rhs_extra, leak_coef, H_new_out);
+        rows_to_bits(K.data(), st);
+        M_new_out = M_exact_bits(st, fr);
+        (void)M_old;
     }
 };
 
@@ -826,6 +970,7 @@ struct MenDriveSim {
     std::vector<std::vector<int8_t>> pr_state;          // Preisach (состояния гистеронов; теперь только 1D)
     std::vector<std::vector<uint64_t>> pr2d_bits;       // FIX: Preisach2D, PR2D_BITS (1 бит на пару)
     std::vector<std::vector<int32_t>> pr2d_rows;        // FIX: Preisach2D, PR2D_ROWS (K_i на строку)
+    std::vector<std::vector<double>> pr2d_fr;           // FIX-HC2: Preisach2D, preisach_solver=exact (доля реле K_i строки i)
     int pr2d_algo;
     std::vector<long double> pr_M;                      // Preisach (намагниченность)
     std::vector<std::vector<double>> pr_sx;             // FIX-HC: Preisach, preisach_solver=exact (дробные состояния реле)
@@ -1253,6 +1398,18 @@ struct MenDriveSim {
             else
                 pr2d_rows.assign(n_fer, std::vector<int32_t>(pr2d->n_grid, 0));
             pr_M.assign(n_fer, -pr2d->Ms);
+            if (mo.preisach_solver == 1) {   // FIX-HC2: exact -- дробные доли, согласованное начальное (alpha <= 0 -> +1)
+                pr2d_fr.assign(n_fer, std::vector<double>(pr2d->n_grid, 0.0));
+                for (int fi = 0; fi < n_fer; ++fi) {
+                    if (pr2d_algo == PR2D_BITS) {
+                        pr2d->init_exact(pr2d_bits[fi].data(), pr2d_fr[fi].data());
+                        pr_M[fi] = pr2d->M_exact_bits(pr2d_bits[fi].data(), pr2d_fr[fi].data());
+                    } else {
+                        pr2d->init_exact(pr2d_rows[fi].data(), pr2d_fr[fi].data());
+                        pr_M[fi] = pr2d->M_exact(pr2d_rows[fi].data(), pr2d_fr[fi].data());
+                    }
+                }
+            }
         }
     }
 
@@ -1260,8 +1417,9 @@ struct MenDriveSim {
     double state_bytes() const {
         if (ferrite_model == Preisach) return (double)n_fer * pr->n_hyst * (mo.preisach_solver == 1 ? 8.0 : 1.0);   // FIX-HC
         if (ferrite_model == Preisach2D) {
-            if (pr2d_algo == PR2D_BITS) return (double)n_fer * 8.0 * PreisachEngine2D::bit_words(pr2d->n_pairs);
-            return (double)n_fer * 4.0 * pr2d->n_grid;
+            const double fx = (mo.preisach_solver == 1) ? (double)n_fer * 8.0 * pr2d->n_grid : 0.0;   // FIX-HC2
+            if (pr2d_algo == PR2D_BITS) return (double)n_fer * 8.0 * PreisachEngine2D::bit_words(pr2d->n_pairs) + fx;
+            return (double)n_fer * 4.0 * pr2d->n_grid + fx;
         }
         return (double)n_fer * 9.0 * sizeof(long double);
     }
@@ -1421,6 +1579,10 @@ struct MenDriveSim {
                     pr->implicit_step_exact(pr_sx[fi].data(), Hz[i], pr_M[fi], rhs_extra, leak_coef, Hz_f, M_new);
                 else if (ferrite_model == Preisach)
                     pr->implicit_step(pr_state[fi].data(), Hz[i], pr_M[fi], rhs_extra, leak_coef, n_newton, Hz_f, M_new);
+                else if (mo.preisach_solver == 1 && pr2d_algo == PR2D_BITS)   // FIX-HC2: энергосогласованный шаг 2D
+                    pr2d->implicit_step_exact(pr2d_bits[fi].data(), pr2d_fr[fi].data(), Hz[i], pr_M[fi], rhs_extra, leak_coef, Hz_f, M_new);
+                else if (mo.preisach_solver == 1)                             // FIX-HC2
+                    pr2d->implicit_step_exact(pr2d_rows[fi].data(), pr2d_fr[fi].data(), Hz[i], pr_M[fi], rhs_extra, leak_coef, Hz_f, M_new);
                 else if (pr2d_algo == PR2D_BITS)
                     pr2d->implicit_step(pr2d_bits[fi].data(), Hz[i], pr_M[fi], rhs_extra, leak_coef, n_newton, Hz_f, M_new);
                 else
@@ -1667,6 +1829,7 @@ struct MenDriveSim {
             ok = ck_write_vec(f, pr_M);
             for (int fi = 0; ok && fi < n_fer; ++fi)
                 ok = (pr2d_algo == PR2D_BITS) ? ck_write_vec(f, pr2d_bits[fi]) : ck_write_vec(f, pr2d_rows[fi]);
+            for (int fi = 0; ok && mo.preisach_solver == 1 && fi < n_fer; ++fi) ok = ck_write_vec(f, pr2d_fr[fi]);   // FIX-HC2
         }
         return ok;
     }
@@ -1691,6 +1854,7 @@ struct MenDriveSim {
             ok = ck_read_vec(f, pr_M);
             for (int fi = 0; ok && fi < n_fer; ++fi)
                 ok = (pr2d_algo == PR2D_BITS) ? ck_read_vec(f, pr2d_bits[fi]) : ck_read_vec(f, pr2d_rows[fi]);
+            for (int fi = 0; ok && mo.preisach_solver == 1 && fi < n_fer; ++fi) ok = ck_read_vec(f, pr2d_fr[fi]);    // FIX-HC2
         }
         return ok;
     }

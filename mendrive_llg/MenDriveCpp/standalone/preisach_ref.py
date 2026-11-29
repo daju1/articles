@@ -19,6 +19,9 @@ preisach_ref.py -- numpy-эталон ферритовой модели Preisach
   пробное M(H) = M_old +- 2w*count считается за O(log n) (searchsorted), пересчёт счётчиков -- только при фиксации.
 Дополнительно (FIX-HC; в C++ -- preisach_solver=exact, по умолчанию cpp): solver='exact' -- энергосогласованный неявный шаг с частичным
 переключением реле на пороге (корень монотонной F(H) находится точно; невязка F_res = 0 до округления).
+FIX-HC2 (2026-11-29, README §14.7): Preisach2D -- класс Preisach2DFast (векторно по ячейкам, rows-представление: одно целое K_i
+на строку сетки + дробная доля fr_i реле K_i), копия PreisachEngine2D::implicit_step (cpp) и implicit_step_exact (exact);
+PreisachSim(model='Preisach2D', n_grid=...).
 """
 import math
 
@@ -321,21 +324,242 @@ class PreisachFast:
 
 
 # ----------------------------------------------------------------------------------------------------------
+# FIX-HC2: Preisach2D (PreisachEngine2D) -- векторно по ячейкам феррита, rows-представление
+# ----------------------------------------------------------------------------------------------------------
+class Preisach2DGrid:
+    """Сетка PreisachEngine2D (mendrive_core.cpp): пары (hc_i, hi_j), alpha_ij = hi_j + hc_i, beta_ij = hi_j - hc_i,
+    вес w_ij = w_hc[i] w_hi[j] scale, scale = Ms / sum w_hc w_hi (порядок суммирования -- i внешний, j внутренний)."""
+
+    def __init__(self, Ms=1.0, Hc_mean=1.0, Hc_sigma=0.3, Hb_sigma=0.5, n_grid=21):
+        n = int(n_grid)
+        if n < 1:
+            raise ValueError('n_grid >= 1')
+        self.n, self.Ms = n, float(Ms)
+        hc_lo = max(0.0, Hc_mean - 4 * Hc_sigma); hc_hi = Hc_mean + 4 * Hc_sigma
+        hi_lo = -4 * Hb_sigma; hi_hi = 4 * Hb_sigma
+        f = np.arange(n) / (n - 1) if n > 1 else np.zeros(1)
+        self.hc = hc_lo + (hc_hi - hc_lo) * f
+        self.hi = hi_lo + (hi_hi - hi_lo) * f
+        self.hi_lo = hi_lo
+        self.dhi = (hi_hi - hi_lo) / (n - 1) if n > 1 else 0.0
+        zc = (self.hc - Hc_mean) / Hc_sigma; zb = (self.hi - 0.0) / Hb_sigma
+        self.w_hc = np.exp((-0.5 * zc) * zc); self.w_hi = np.exp((-0.5 * zb) * zb)
+        wsum = float(np.cumsum((self.w_hc[:, None] * self.w_hi[None, :]).ravel())[-1])   # последовательно, как в C++
+        self.scale = self.Ms / wsum
+        self.S_hi = np.concatenate([[0.0], np.cumsum(self.w_hi)])
+        self.S_tot = float(self.S_hi[n])
+        self.A = self.hi[None, :] + self.hc[:, None]          # alpha_ij (строка i -- hc_i)
+        self.B = self.hi[None, :] - self.hc[:, None]          # beta_ij
+        inf = np.full((n, 1), np.inf)
+        self.Ap = np.concatenate([-inf, self.A, inf], axis=1)  # Ap[i, g+1] = A[i, g]
+        self.Bp = np.concatenate([-inf, self.B, inf], axis=1)
+        self.w_hi_pad = np.concatenate([self.w_hi, [0.0]])
+        self.rows = np.arange(n)[None, :]
+
+    def count_up(self, H):
+        """#{j: H >= alpha_ij} для каждой строки (как PreisachEngine2D::count_up); H -- (m,), результат (m, n)."""
+        n = self.n; Hc = H[:, None]
+        if self.dhi > 0:
+            with np.errstate(invalid='ignore'):
+                x = (Hc - self.hc[None, :] - self.hi_lo) / self.dhi
+                g = np.where(~(x > -1), 0.0, np.where(x >= n, float(n), np.floor(np.where(np.isfinite(x), x, 0.0)) + 1))
+            g = np.clip(g.astype(np.int64), 0, n)
+        else:
+            g = np.zeros((H.size, n), dtype=np.int64)
+        while True:
+            inc = (g < n) & (Hc >= self.Ap[self.rows, g + 1])
+            if not inc.any():
+                break
+            g = g + inc
+        while True:
+            dec = (g > 0) & ~(Hc >= self.Ap[self.rows, g])
+            if not dec.any():
+                break
+            g = g - dec
+        return g
+
+    def first_dn(self, H):
+        """Наименьшее j с H <= beta_ij (как PreisachEngine2D::first_dn)."""
+        n = self.n; Hc = H[:, None]
+        if self.dhi > 0:
+            with np.errstate(invalid='ignore'):
+                x = (Hc + self.hc[None, :] - self.hi_lo) / self.dhi
+                g = np.where(~(x > 0), 0.0, np.where(x >= n, float(n), np.ceil(np.where(np.isfinite(x), x, 0.0))))
+            g = np.clip(g.astype(np.int64), 0, n)
+        else:
+            g = np.full((H.size, n), n, dtype=np.int64)
+        while True:
+            dec = (g > 0) & (Hc <= self.Bp[self.rows, g])
+            if not dec.any():
+                break
+            g = g - dec
+        while True:
+            inc = (g < n) & ~(Hc <= self.Bp[self.rows, g + 1])
+            if not inc.any():
+                break
+            g = g + inc
+        return g
+
+    def M_rows(self, K, fr=None):
+        """M = scale * sum_i w_hc[i] (2 (S_hi[K_i] + fr_i w_hi[K_i]) - S_tot); сумма последовательная (как acc в C++)."""
+        s = self.S_hi[K]
+        if fr is not None:
+            s = s + np.where(fr != 0.0, fr * self.w_hi_pad[K], 0.0)
+        terms = self.w_hc[None, :] * (2 * s - self.S_tot)
+        return np.cumsum(terms, axis=1)[:, -1] * self.scale
+
+
+class Preisach2DFast(Preisach2DGrid):
+    """Состояние ячейки c: K[c, i] -- реле j < K включены (+1), fr[c, i] in [0,1) -- доля включения реле j = K (только exact),
+    остальные -1. Для preisach_solver=cpp fr == 0 всегда; состояния реле те же, что у PR2D_ROWS/PR2D_BITS в C++."""
+
+    def __init__(self, Ms, Hc_mean, Hc_sigma, Hb_sigma, n_grid, n_cells):
+        super().__init__(Ms, Hc_mean, Hc_sigma, Hb_sigma, n_grid)
+        self.nc = n_cells
+        self.K = np.zeros((n_cells, self.n), dtype=np.int64)
+        self.fr = np.zeros((n_cells, self.n))
+
+    def M_of(self):
+        return self.M_rows(self.K, self.fr)
+
+    def trial(self, H_old, H_new):
+        rising = H_new >= H_old
+        kn = np.where(rising[:, None], np.maximum(self.K, self.count_up(H_new)), np.minimum(self.K, self.first_dn(H_new)))
+        return self.M_rows(kn), kn
+
+    def commit(self, H_old, H_new):
+        M, kn = self.trial(H_old, H_new)
+        self.K = kn; self.fr[:] = 0.0
+        return M
+
+    def implicit_step(self, H_old, M_old, rhs, leak, n_iter, tol=1e-10):
+        """Векторная копия PreisachEngine2D::implicit_step (cpp: демпфированная 0.5 секущая, реле целиком)."""
+        H_new = H_old - rhs
+        active = np.ones(H_old.size, dtype=bool)
+        for _ in range(n_iter):
+            M_new, _ = self.trial(H_old, H_new)
+            F = H_new - H_old + FP * (M_new - M_old) + leak * H_new + rhs
+            with np.errstate(divide='ignore', invalid='ignore'):
+                dMdH = (M_new - M_old) / (H_new - H_old + 1e-15)
+            dMdH = np.where(np.isnan(dMdH) & (M_new == M_old), 0.0, dMdH)   # FIX-HC2: 0/0 -> 0 (иначе NaN/blow-up)
+            with np.errstate(invalid='ignore'):
+                delta = F / (1.0 + FP * dMdH + leak)
+            H_new = np.where(active, H_new - 0.5 * delta, H_new)
+            active &= ~(np.abs(delta) < tol)
+            if not active.any():
+                break
+        M_new, kn = self.trial(H_old, H_new)
+        self.K = kn
+        return H_new, M_new
+
+    # ---------------- FIX-HC2: энергосогласованный шаг (частичное переключение реле на пороге) ----------------
+    def implicit_step_exact(self, H_old, M_old, rhs, leak):
+        """Корень F(H) = (1+leak) H - b + 4 pi (M(H) - M_old) = 0, b = H_old - rhs. M(H) -- лестница по порогам alpha_ij
+        (подъём, H >= H_old) или beta_ij (спад); кандидаты -- реле с порогом между H_old и b/(1+leak), в порядке
+        возрастания alpha / убывания beta (при равенстве -- по строке i). Корень на скачке -> реле на пороге включается
+        (выключается) частично. Копия PreisachEngine2D::exact_core (C++); P_num = 0 до округления."""
+        nc, n = self.nc, self.n
+        K, fr = self.K, self.fr
+        a1 = 1.0 + leak
+        b = H_old - rhs
+        H = b / a1
+        rising = H >= H_old
+        c8 = 8 * math.pi * self.scale
+        cu = self.count_up(H); fd = self.first_dn(H)
+        top = K - 1 + (fr > 0)
+        m = np.where(rising[:, None], np.maximum(cu - K, 0), np.maximum(top - fd + 1, 0))
+        flat = m.ravel(); tot = int(flat.sum())
+        if tot:
+            pid = np.repeat(np.arange(nc * n), flat)
+            start = np.cumsum(flat) - flat
+            t = np.arange(tot) - np.repeat(start, flat)
+            c = pid // n; i = pid % n
+            r = rising[c]
+            K0 = K[c, i]; f0 = fr[c, i]
+            j = np.where(r, K0 + t, top[c, i] - t)
+            first = t == 0
+            fold = np.where(r & first, f0, 0.0)                                     # доля включения до шага (подъём)
+            dd = np.where(r, np.where(first, 1.0 - f0, 1.0), np.where(first & (f0 > 0), f0, 1.0))
+            thr = np.where(r, self.A[i, j], self.B[i, j])
+            dF = c8 * (self.w_hc[i] * self.w_hi[j]) * dd
+            o = np.lexsort((i, np.where(r, thr, -thr), c))
+            c, i, j, thr, dF, dd, fold, r = c[o], i[o], j[o], thr[o], dF[o], dd[o], fold[o], r[o]
+            cnt = np.bincount(c, minlength=nc); cst = np.cumsum(cnt) - cnt
+            rank = np.arange(tot) - cst[c]
+            mm = int(cnt.max())
+            THR = np.zeros((nc, mm)); DF = np.zeros((nc, mm)); VAL = np.zeros((nc, mm), dtype=bool)
+            THR[c, rank] = thr; DF[c, rank] = dF; VAL[c, rank] = True
+            cum = np.cumsum(DF, axis=1)
+            cprev = np.concatenate([np.zeros((nc, 1)), cum[:, :-1]], axis=1)          # acc перед реле k
+            sg = np.where(rising, 1.0, -1.0)[:, None]
+            Hprev = (b[:, None] - sg * cprev) / a1                                     # H перед реле k
+            Fm = a1 * THR - b[:, None] + sg * cprev
+            Fp = Fm + sg * DF
+            stop = np.where(rising[:, None], THR > Hprev, THR < Hprev)
+            part = np.where(rising[:, None], Fp >= 0, Fp <= 0)
+            ev = VAL & (stop | part)
+            has = ev.any(axis=1)
+            kst = np.where(has, np.argmax(ev, axis=1), cnt)                            # число полных переключений
+            rr = np.arange(nc)
+            Hend = (b - sg[:, 0] * cum[rr, np.maximum(cnt - 1, 0)] * (cnt > 0)) / a1   # все кандидаты переключены
+            kk = np.minimum(kst, mm - 1)
+            Hk = np.where(kst < cnt, Hprev[rr, kk], Hend)
+            ispart = has & ~stop[rr, kk] & (kst < cnt)
+            Hk = np.where(ispart, THR[rr, kk], Hk)
+            H = np.where(cnt > 0, Hk, H)
+            # полные переключения
+            full = rank < kst[c]
+            if full.any():
+                fi = c[full] * n + i[full]; fj = j[full]; fu = r[full]
+                Kf = K.reshape(-1)
+                np.maximum.at(Kf, fi[fu], fj[fu] + 1)
+                np.minimum.at(Kf, fi[~fu], fj[~fu])
+                fr.reshape(-1)[fi] = 0.0
+            # частичное переключение (не более одного реле на ячейку)
+            pc = np.nonzero(ispart)[0]
+            if pc.size:
+                sel = np.nonzero(np.isin(c, pc) & (rank == kst[c]))[0]
+                cc = c[sel]; ii = i[sel]; jj = j[sel]; ru = r[sel]
+                Fmk = Fm[cc, kst[cc]]; DFk = DF[cc, kst[cc]]
+                f = np.clip(np.where(ru, -Fmk / DFk, Fmk / DFk), 0.0, 1.0)
+                fn = np.where(ru, fold[sel] + f * dd[sel], dd[sel] * (1.0 - f))
+                K[cc, ii] = np.where(fn >= 1.0, jj + 1, jj)
+                fr[cc, ii] = np.where(fn >= 1.0, 0.0, fn)
+        return H, self.M_of()
+
+    def init_exact(self):
+        """Как PreisachEngine2D::init_exact: K_i = count_up(i, 0) (реле с alpha <= 0 включены), fr = 0."""
+        self.K = np.maximum(self.K, self.count_up(np.zeros(self.nc))); self.fr[:] = 0.0
+        return self.M_of()
+
+    # ---------------- состояние ----------------
+    def get_state(self):
+        return dict(pr2_K=self.K.copy(), pr2_fr=self.fr.copy())
+
+    def set_state(self, d):
+        self.K = np.array(d['pr2_K'], dtype=np.int64); self.fr = np.array(d['pr2_fr'], dtype=float)
+
+
+# ----------------------------------------------------------------------------------------------------------
 # FDTD + Preisach (TE, jm_z_right) -- копия MenDriveSim::step_once (ferrite_model = Preisach)
 # ----------------------------------------------------------------------------------------------------------
 class PreisachSim(FDTD1D):
     def __init__(self, N=160, a=0.2, h_l=0.2, h_r=0.2, dt_frac=0.1, sigma_e_left=3.0, skin_depth=0.06,
                  Ms=1.0, n_hyst_pr=2001, Hc_mean_pr=1.0, Hc_sigma_pr=0.3, Hb_sigma_pr=0.5, sigma_m_leak_pr=3.0,
                  n_newton=20, rng_impl='libstdc++', solver='cpp', ramp_shape='linear', dt_override=0.0,
-                 excitation_mode='jm_z_right'):
+                 excitation_mode='jm_z_right', model='Preisach', n_grid=21):
         super().__init__(N=N, a=a, h_l=h_l, h_r=h_r, dt_frac=dt_frac, excitation_mode=excitation_mode,
                          polarization='auto', sigma_e_left=sigma_e_left, skin_depth=skin_depth,
                          ramp_shape=ramp_shape, dt_override=dt_override)
         assert self.upd_TE and not self.upd_TM and self.kind == 'm' and self.comp == 'z'
         self.fer = np.nonzero(self.rightB)[0]
-        al, be = preisach_thresholds(n_hyst_pr, Hc_mean_pr, Hc_sigma_pr, Hb_sigma_pr, rng_impl)
-        self.alpha, self.beta = al, be
-        self.pr = PreisachFast(al, be, Ms, self.fer.size)
+        self.model = model
+        if model == 'Preisach2D':   # FIX-HC2: PreisachEngine2D (n_grid узлов на ось, rows-представление)
+            self.pr = Preisach2DFast(Ms, Hc_mean_pr, Hc_sigma_pr, Hb_sigma_pr, n_grid, self.fer.size)
+        else:
+            al, be = preisach_thresholds(n_hyst_pr, Hc_mean_pr, Hc_sigma_pr, Hb_sigma_pr, rng_impl)
+            self.alpha, self.beta = al, be
+            self.pr = PreisachFast(al, be, Ms, self.fer.size)
         self.prM = np.full(self.fer.size, -Ms)
         self.leak = FP * sigma_m_leak_pr * self.dt
         self.sigma_m_pr = sigma_m_leak_pr

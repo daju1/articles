@@ -153,7 +153,7 @@ static const ParamDef PARAMS[] = {
     {"ramp_shape",      "linear",   2, "linear: разгон t/(ramp_periods*T) (как раньше) | cos2: (1-cos(pi t/(ramp_periods*T)))/2 -- гладкое включение"},
     {"period_sync",     "0",        2, "1 = dt = T/ceil(T/(dt_frac*dx)): целое число шагов на период -> нет стробоскопического алиасинга 2*omega0 (README §13.1)"},
     // --- FIX-HC: решатель неявного шага Preisach (README §14); по умолчанию -- прежний бит-в-бит
-    {"preisach_solver", "cpp",      2, "Preisach (1D): cpp = прежний (демпф. секущая, n_newton итераций; невязка -> P_num) | exact = точный корень, частичное переключение реле на пороге (P_num = 0)"},
+    {"preisach_solver", "cpp",      2, "Preisach и Preisach2D (rows/bits, FIX-HC2): cpp = прежний (демпф. секущая, n_newton итераций; невязка -> P_num) | exact = точный корень, частичное переключение реле на пороге (P_num = 0)"},
     // --- USERFORCE: сила по объёмной формуле пользователя (32.1*), вариант Б (README §13.4); на динамику не влияет
     {"user_force",      "0",        2, "1 = F_user_* (32.1*, вариант Б) и баланс Минковского по областям (F_M_*, R_M) в periods.csv и summary.txt"},
     {"user_force_jm_sign","1",      2, "знак члена -(1/c) j_m x D: 1 = «−» (дуальная сила Лоренца, по умолчанию) | -1 = «+» (как в (18.2))"},

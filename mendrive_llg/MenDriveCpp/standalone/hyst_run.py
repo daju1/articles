@@ -2,6 +2,7 @@
 """
 hyst_run.py -- длинные прогоны numpy-эталона Preisach / Linear (TE, jm_z_right) с диагностикой README §12-13
 кусками по времени (состояние в .npz). Добавляется в конец бандла после preisach_ref.py.
+FIX-HC2: model='Preisach2D' (n_grid) -- PreisachEngine2D, состояние rows (pr2_K, pr2_fr).
 Пер-периодные величины (period_sync=1: блок = ровно T):
   P_src, Pe (sigma_e E^2), Pm (sigma_m H^2), Pmag (H dM/dt), Pnum, W_field, D_T (точное T^Y), dTxx_old, G_gap(конец),
   F_* (UF_COLS[:11]) для s = +1 и s = -1, dGb_dt, R_M, G_L, G_R, Hfer_max.
@@ -67,6 +68,9 @@ def make_sim(cfg):
     if cfg['model'] == 'Preisach':
         return PreisachSim(N=cfg['N'], n_hyst_pr=cfg['n_hyst'], n_newton=cfg['n_newton'], solver=cfg.get('solver', 'cpp'),
                            ramp_shape=cfg.get('ramp_shape', 'cos2'), dt_override=dt, rng_impl=cfg.get('rng', 'libstdc++'))
+    if cfg['model'] == 'Preisach2D':   # FIX-HC2: PreisachEngine2D (rows), n_grid узлов на ось
+        return PreisachSim(N=cfg['N'], model='Preisach2D', n_grid=cfg.get('n_grid', 41), n_newton=cfg['n_newton'],
+                           solver=cfg.get('solver', 'cpp'), ramp_shape=cfg.get('ramp_shape', 'cos2'), dt_override=dt)
     return LinearSim(N=cfg['N'], mu=cfg['mu'], sigma_m=cfg['sigma_m'], dt_override=dt, ramp_shape=cfg.get('ramp_shape', 'cos2'))
 
 
@@ -218,11 +222,12 @@ class HystRun:
 if __name__ == '__main__':
     # python3 hyst_run.py <имя> key=val ... [budget=секунд] [dir=tmp_hyst]  -- продолжаемый прогон (состояние <dir>/<имя>.npz)
     # пример: python3 hyst_run.py prX_A30_N80 model=Preisach N=80 amp=30 solver=exact n_periods=170
+    #         python3 hyst_run.py p2X_A30_N80_g41 model=Preisach2D n_grid=41 N=80 amp=30 solver=exact n_periods=170
     import os
     import sys
     name = sys.argv[1]
     cfg = dict(model='Preisach', N=80, n_hyst=2001, n_newton=20, omega0=3.0, amp=5.0, ramp_periods=5.0, n_periods=170,
-               period_sync=1, ramp_shape='cos2', solver='cpp', mu=1.0, sigma_m=3.0)
+               period_sync=1, ramp_shape='cos2', solver='cpp', mu=1.0, sigma_m=3.0, n_grid=41)
     budget, d = 1e18, 'tmp_hyst'
     for kv in sys.argv[2:]:
         k, v = kv.split('=', 1)

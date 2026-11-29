@@ -615,3 +615,191 @@ python3 plot.py out/linear_check_TM --compare out/linear_check_TM/linear_analyti
 * Ячейка 527 (Arg E): внутри цикла по `y_d` стоит `pl = plot(...)` вместо `pl += ...`, поэтому строится только
   последний `y_d`. В ветке `is_TE` нет подстановки `(x=x, y=y_d)` у `Ey_*_d`.
 * `calc_F_jmD_conj_right(..., logging=True)` — умолчание изменено на `True`. Похоже на отладочный остаток.
+
+## 12. «Опора на вакуум» зазора: тождество импульса, формы сигнала, накачка → затухание (`// GAP:`, `// WAVE:`, `// PULSE:`)
+
+Цель: искать «опору на вакуум как целое» как интеграл тензора по вакууму зазора $|x|\le a$ в нелинейном и
+нестационарном режиме и отделить физический остаток от погрешности. Всё ниже — диагностика (`GAP`) и новые
+формы источника (`WAVE`, `PULSE`); при параметрах по умолчанию динамика та же бит-в-бит (§12.8).
+
+### 12.1. Непрерывное тождество (ВЫВОД из уравнений Максвелла в вакууме)
+
+В зазоре (вакуум, $c=1$, гауссовы единицы, поля зависят только от $x$) для обеих пар
+TE $=(E_y,H_z)$: $\partial_tE_y=-\partial_xH_z$, $\partial_tH_z=-\partial_xE_y$ и TM $=(E_z,H_y)$: $\partial_tE_z=\partial_xH_y$, $\partial_tH_y=\partial_xE_z$
+$$g_x=\frac{1}{4\pi c}(\mathbf E\times\mathbf H)_x=\frac{E_yH_z-E_zH_y}{4\pi},\qquad
+T_{xx}=\frac{E_y^2+E_z^2+H_y^2+H_z^2}{8\pi}\ (=-\sigma_{xx}),\qquad \partial_tg_x+\partial_xT_{xx}=0 .$$
+Интеграл по зазору, $G(t)=\int_{-a}^{a}g_x\,dx$:
+$$\frac{dG}{dt}=T_{xx}(-a)-T_{xx}(a)\quad\Rightarrow\quad
+D_T\equiv\big\langle T_{xx}(a)-T_{xx}(-a)\big\rangle_\tau=-\frac1\tau\big[G\big]_t^{t+\tau}\equiv D_g .$$
+**Знак.** В постановке задачи $D_g=\frac1\tau[\int g_x dx]_t^{t+\tau}$; из $\partial_tg_x=-\partial_xT_{xx}$ следует знак минус. В коде
+$D_g:=-\frac1\tau[G]$, тогда $D_T=D_g$ и $R=D_T-D_g$.
+
+**Следствие.** $D_T$ — средняя сила на стенки со стороны зазора, $dTxx$ в прежних обозначениях. Для ограниченного поля
+$|D_T|\le 2\max|G|/\tau\to0$ при $\tau\to\infty$; в периодическом режиме $\langle D_T\rangle=0$ точно. Использованы только уравнения
+вакуума в зазоре, поэтому вывод не зависит от нелинейности, гистерезиса и нестационарности феррита и от того, как
+считается сила в веществе. Для максвелловой формы ненулевой средний «толчок» возможен лишь при неограниченном
+росте $G$. Отсюда два кандидата на эффект: поправка $\Delta T_{ik}$ к тензору в вакууме (§12.6) или численная ошибка.
+
+### 12.2. Точное дискретное тождество на сетке Йи (ВЫВОД; проверено numpy)
+
+Вакуумная часть схемы ($\lambda=\Delta t/\Delta x$; в коде после шага $E\to t_{n+1}$, $H\to t_{n+3/2}$, буферы `*_new` хранят $H^{n+1/2}$):
+$$E_i^{n+1}=E_i^n-\lambda\big(H_{i+\frac12}^{n+\frac12}-H_{i-\frac12}^{n+\frac12}\big),\qquad
+H_{i+\frac12}^{n+\frac32}=H_{i+\frac12}^{n+\frac12}-\lambda\big(E_{i+1}^{n+1}-E_i^{n+1}\big).$$
+Импульс зазора возьмём как билинейную форму по всем соседним парам $E$–$H$ с весом $\tfrac12$:
+$$G^n=\frac{\Delta x}{4\pi}\sum_{k=i_L}^{i_R-1}\frac{H_{z,k+\frac12}^{n+\frac12}\big(E_{y,k}^n+E_{y,k+1}^n\big)-H_{y,k+\frac12}^{n+\frac12}\big(E_{z,k}^n+E_{z,k+1}^n\big)}{2}.$$
+Тогда $G^{n+1}-G^n=\big[B(E^{n+1},H^{n+\frac32})-B(E^{n+1},H^{n+\frac12})\big]+\big[B(E^{n+1},H^{n+\frac12})-B(E^n,H^{n+\frac12})\big]$, и каждая скобка
+телескопируется, так как $\sum_i(a_i-a_{i-1})\frac{a_i+a_{i-1}}2=\frac{a_{\rm last}^2-a_{\rm first}^2}2$. Получаем **точно** (алгебраически):
+$$G^{n+1}-G^n=-\Delta t\,\big[T^Y_{i_R}-T^Y_{i_L}\big],\qquad
+T^Y_i=\frac{(E_{y,i}^{n+1})^2+(E_{z,i}^{n+1})^2+H_{z,i-\frac12}^{n+\frac12}H_{z,i+\frac12}^{n+\frac12}+H_{y,i-\frac12}^{n+\frac12}H_{y,i+\frac12}^{n+\frac12}}{8\pi}.$$
+Условие: все $E$-узлы $[i_L,i_R]$ и $H$-узлы $[i_L,i_R-1]$ — вакуум ($C_a=1$, $\varepsilon=1$, $\sigma=0$, без источника). Узлы `iL_A`, `iR_A`
+ближайшие к $\mp a$; если такой узел попал в стенку (округление `xA < -a`), граница сдвигается на узел внутрь
+(`gap_shifted=1`, печать `[gap]`). Тождество тогда выполняется для чуть меньшего зазора.
+
+**Старая оценка** `Txx_at(i)` $=\big[E_i^2+\big(\tfrac{H_{i-1/2}+H_{i+1/2}}2\big)^2\big]/8\pi$ берёт $H$ на $\Delta t$ позже, $t_{n+3/2}$, и квадрат среднего вместо
+произведения:
+$$\Big(\frac{H_-+H_+}2\Big)^2-H_-H_+=\frac{(H_+-H_-)^2}{4}\ \ge0 .$$
+Отсюда положительная на каждой границе ошибка $O(\Delta x^2)$, разная у левой и правой стенки, и неточное среднее на конечном окне.
+Поэтому прежний `dTxx_avg` при $N=80/160/320$ ($+9.7\cdot10^{-6}$, $-8.9\cdot10^{-7}$, $-2.7\cdot10^{-6}$) — кандидат на погрешность оценки. Столбец `dTxx_minus_D_T` показывает её прямо.
+
+**numpy-проверка** (`fdtd1d_ref.py`: `gap_nodes`, `gap_momentum`, `gap_flux`, `run_gap`; `tests/test_gap_identity.py`). Линейная
+модель $N=80$, $\mu=3$, $\sigma_m=0.3$, $\varepsilon_{fer}=2$, $\sigma_{e,l}=3$, `dt_frac=0.2`, $\omega_0=3$, float64:
+
+| возбуждение | форма | $\max\vert R\vert/$масштаб по периодам | $D_T$ (8-й период) | $D_g$ | `dTxx` (старый) |
+|---|---|---|---|---|---|
+| `jm_z_right` (TE) | sine | $2.1\cdot10^{-16}$ | $2.3684\cdot10^{-7}$ | $2.3684\cdot10^{-7}$ | $1.3997\cdot10^{-6}$ |
+| `jm_z_right` (TE) | saw | $1.1\cdot10^{-16}$ | $-1.3512\cdot10^{-6}$ | $-1.3512\cdot10^{-6}$ | $-3.9751\cdot10^{-7}$ |
+| `je_z_left` (TM) | sine | $1.4\cdot10^{-16}$ | $-1.5737\cdot10^{-7}$ | $-1.5737\cdot10^{-7}$ | $2.0482\cdot10^{-7}$ |
+| `je_z_left` (TM) | saw | $3.1\cdot10^{-16}$ | $-1.4186\cdot10^{-7}$ | $-1.4186\cdot10^{-7}$ | $1.2626\cdot10^{-7}$ |
+
+Масштаб — $\langle|T^Y_{i_R}|+|T^Y_{i_L}|\rangle$. Импульсный режим, numpy, `jm_z_right`, 2 цикла по 3+3 периода (поле к концу паузы не затухло полностью):
+impulse $=6.3\cdot10^{-10}$, $-5.2\cdot10^{-12}$, то есть $=-dG$ с $|R|\sim10^{-18}$. Старая оценка даёт impulse_old $=2.56\cdot10^{-6}$ в **каждом** цикле.
+Это фиктивный «толчок» оценки `Txx_at`.
+
+**Что пишется.** `gap_diag=1` (по умолчанию) добавляет в конец `periods.csv` столбцы
+`D_T, D_g, R_gap, R_rel, dTxx_minus_D_T, D_T_corr, D_g_corr, R_corr, G_gap`. Значения за период:
+$D_T=\frac1{n_{pp}}\sum(T^Y_{i_R}-T^Y_{i_L})$; $D_g=-(G_{\rm end}-G_{\rm start})/(n_{pp}\Delta t)$; `R_rel` $=|R|/\langle|T^Y_{i_R}|+|T^Y_{i_L}|\rangle$; `G_gap` — $G$ в конце периода.
+В `summary.txt` пишутся `gap_iL, gap_iR, gap_x_left, gap_x_right, gap_exact, gap_shifted` и средние по окну `last_frac`:
+`D_T_avg, D_g_avg, R_gap_avg, R_over_D_T` ($|R|/|D_T|$), `R_over_scale, R_rel_max_period, gap_flux_scale, dTxx_minus_D_T, G_gap_window_start, G_gap_end, D_T_corr_avg, D_g_corr_avg, R_corr_avg, force_per_kW_src_c, D_T_force_per_kW_src_c`.
+Накопители — long double с суммированием Кэхэна. `gap_diag=0` даёт файлы в точности прежнего вида.
+
+### 12.3. Форма сигнала источника (`// WAVE:`)
+
+$j(x,t)=\text{amp}\cdot\text{ramp}(t)\cdot e^{-\xi/\delta}\cdot w(\omega_0t)$, $w(\varphi)=s\cdot w_{\rm raw}(u)$, $u=\frac{\varphi}{2\pi}\bmod1$.
+
+| параметр | умолч. | смысл |
+|---|---|---|
+| `src_waveform` | `sine` | `sine` \| `saw` \| `saw_rev` \| `square_asym` \| `harm2` |
+| `src_norm` | `rms` | `rms`: $\mathrm{rms}(w)=1/\sqrt2$ (как у $\sin$ при той же amp); `peak`: $\max\lvert w\rvert=1$ |
+| `src_edge` | 0.05 | ширина сглаживания фронтов $e$ (доля периода), $0\le e<0.5$; $e=0$ — разрыв |
+| `src_duty` | 0.5 | `square_asym`: доля $d$ периода с положительным уровнем |
+| `src_time_reverse` | 0 | 1: $w(\varphi)\to w(-\varphi)$ для любой формы |
+| `src_h2`, `src_h2_phase` | 0.5, $\pi/4$ | `harm2`: $w_{\rm raw}=\sin\varphi+h_2\sin(2\varphi+\psi)$ |
+
+* `saw`: $w_{\rm raw}=2u_c$, $u_c=u-\lfloor u+\frac12\rfloor\in[-\frac12,\frac12)$. Сброс $+1\to-1$ около $u_c=\pm\frac12$ на ширине $e$ сделан нечётным кубическим
+  сплайном $p(v)=(e-\frac32)v+\frac12v^3$, $v\in[-1,1]$: значение и наклон 2 непрерывны (класс $C^1$), чтобы не плодить численный шум.
+* `saw_rev`: $w_{\rm rev}(\varphi)=w_{\rm saw}(-\varphi)$ — тот же код с обращением $u\to(-u)\bmod1$, то есть обращение времени точно.
+* `square_asym`: уровни $+(1-d)$ на доле $d$ и $-d$ на остальной части периода (среднее 0). Фронты — приподнятый косинус ширины $e$, он антисимметричен
+  относительно середины фронта, поэтому среднее остаётся 0. Нужно $e<\min(d,1-d)$.
+* Нормировка $s$ — по выборке $2^{16}$ точек (печать `[wave] ... scale, rms, peak, mean`); для sine $s=1$.
+  Пример: saw rms → $s=1.27387$, square_asym($d=0.25$) rms → $s=1.69031$.
+* Равная **средняя мощность** $P_{src}$ задаётся не нормировкой, а подбором amp: `saw_test.sh` делает это короткими калибровочными
+  прогонами, $\text{amp}\leftarrow\text{amp}\sqrt{P_{src}(\text{sine})/P_{src}}$, 2 итерации.
+* Ограничение: формы $\ne$ sine и `src_time_reverse=1` пока несовместимы с `src_k_phase` $\ne0$ (ошибка при запуске).
+
+**ВЫВОД о симметрии (важно для критерия).** Пила нечётна: $w_{\rm saw}(-\varphi)=-w_{\rm saw}(\varphi)$. Значит, `saw_rev` = `saw` со сменой знака
+источника, а $T_{xx}$ квадратична по полям. Если петля феррита симметрична ($M(-H)=-M(H)$, нет смещения), то ожидается
+$D_T(\texttt{saw\_rev})=D_T(\texttt{saw})$, а не смена знака. Смена знака при равных модулях означала бы $D_T=0$. Различие saw/saw_rev
+измеряет только асимметрию петли: начальное состояние $M=-M_s$, конечная выборка $H_b$ в 1D-Preisach, подмагничивание.
+Обращение времени без такой симметрии даёт `harm2` с $\psi\ne0,\pi$: `src_time_reverse=0/1` (проверено в тесте, `harm2 rev`).
+
+### 12.4. Режим накачка → затухание (`// PULSE:`)
+
+| параметр | умолч. | смысл |
+|---|---|---|
+| `src_cycles` | 0 | $M$ — число циклов накачки; 0 = выкл. |
+| `src_on_periods` | 0 | $K_{on}$ — накачка в цикле, периодов |
+| `src_off_periods` | 0 | $K_{off}$ — свободное затухание, периодов |
+| `src_pulse_edge` | 1 | длительность гладкого фронта огибающей, периодов |
+
+Огибающая заменяет `ramp_periods`. В цикле $c=\lfloor t/T_c\rfloor$, $T_c=(K_{on}+K_{off})T$, $\tau=t-cT_c$:
+$\text{env}=S(\tau/T_e)\,S\big((K_{on}T-\tau)/T_e\big)$ при $\tau<K_{on}T$, иначе 0. Здесь $S(x)=\frac{1-\cos\pi x}2$ на $[0,1]$, $T_e=\min(\texttt{src\_pulse\_edge}\cdot T,\,K_{on}T/2)$.
+После $M$ циклов источник выключен.
+Границы циклов в шагах: $n_c=\mathrm{round}(T_c/\Delta t)$ от $t=0$. За каждый цикл в `pulses.csv` пишется строка:
+
+`cycle, t_end, src_on, valid, impulse, impulse_old, dG, R_imp, R_rel, impulse_corr, dG_corr, R_corr, E_src, E_diss, E_num, W_field_end, G_end, cum_impulse, cum_impulse_old, N_s_per_kJ`
+
+Здесь $\Delta p=\int_{\rm цикл}\big(T^Y_{i_R}-T^Y_{i_L}\big)dt$ (`impulse`) — полный импульс, переданный стенкам из зазора за цикл; `dG` $=[G]_{\rm цикл}$; `R_imp` $=\Delta p+dG$;
+`impulse_old` — то же по `Txx_at`. `E_src`, `E_diss`, `E_num` — $\int P\,dt$; `N_s_per_kJ` $=10^5\Delta p/(c\,E_{src})$ — то же отношение, что Н/кВт.
+В `summary.txt` пишутся средние по циклам накачки `pulse_impulse_mean` («сумма толчков за цикл»), `pulse_impulse_old_mean, pulse_dG_mean, pulse_R_mean, pulse_R_rel_max, pulse_E_src_mean, pulse_N_s_per_kJ(_old)` и итоги по всем циклам `pulse_*_total_all_cycles`.
+
+**Интерпретация (ВЫВОД).** $\Delta p=-[G]_{\rm цикл}$ точно. Если к концу паузы поле в зазоре затухло ($W\to0$, $G\to0$ на обоих концах цикла), то
+сумма толчков за цикл $\to0$ при любой нелинейности феррита. Остаток ограничен $|G|$ на границах цикла, его показывают `G_end` и `W_field_end`.
+Сходимость по $N$ — `pulse_test.sh`: для точного $\Delta p$ остаток определяется затуханием, а не сеткой. `impulse_old` должен убывать как $O(\Delta x^2)$, если это ошибка оценки.
+
+### 12.5. Н/кВт: правильная формула
+
+Код считает в $c=1$, единица времени $\tau_0=L_0/c$. $T_{xx}$ — в дин/см², $P_{src}$ — мощность на единицу площади за $\tau_0$:
+$P_{\rm СГС}=P_{code}L_0/\tau_0=c\,P_{code}$ эрг/(с·см²). Поэтому
+$$\text{Н/кВт}=\frac{10^{-5}\,F[\text{дин}]}{10^{-10}\,P[\text{эрг/с}]}=10^5\,\frac{\texttt{dTxx}}{c\,P_{src}},\qquad c=2.99792458\cdot10^{10}\ \text{см/с}$$
+(NOTE_MenDrive_qnm_force_check_2026-11-28 §6.1). Формула не зависит от `length_unit_cm` и `area_cm2`. Прежние `force_per_kW*` считают $P\cdot L^2/\texttt{time\_unit\_s}$ и не
+умножают мощность на площадь, поэтому верны только при `length_unit_cm=1`, `area_cm2=1`, `time_unit_s=1/c`. По умолчанию (`time_unit_s=1`) они завышены в $c$ раз:
+$+20.3$ Н/кВт из лога ($N=80$) физически равны $+6.8\cdot10^{-10}$ Н/кВт. Прежние строки оставлены без изменений, добавлены
+`force_per_kW_src_c` (по `dTxx_avg`) и `D_T_force_per_kW_src_c` (по точному $D_T$).
+
+### 12.6. Хук поправки тензора (`tensor_correction = none | user`)
+
+В `mendrive_core.cpp` перед `struct MenDriveSim`:
+```cpp
+struct GapPointFields { int side; long double x, t, dt, Ey, Ez, Hy, Hz, dEy_dt, dEz_dt, dHy_dt, dHz_dt; };
+static inline long double extra_stress_xx(const GapPointFields& q, int tensor_correction);  // Delta T_xx, умолч. 0
+static inline long double extra_momentum_x(const GapPointFields& q, int tensor_correction); // Delta g_x,  умолч. 0
+```
+Поля в узле $i$ в момент $t_n$: $E=E^n$; $H=\frac14(H^{n-1/2}+H^{n+1/2})_{i\mp1/2}$; $\dot E=(E^n-E^{n-1})/\Delta t$; $\dot H$ — центральная разность в $t_n$.
+`side` $=\pm1$ — граница $\pm a$, 0 — внутренний узел. Для `user` сейчас стоит заглушка `TODO(user)`. Сюда подставляется $\Delta_{ik}$ из результата теоретической задачи
+`ponderomotive_forces/NOTE_delta_T_dynamic_2026-11-29.md`. Диагностика считает
+$D_T^{corr}=\langle T^Y+\Delta T_{xx}\rangle_{a}-\langle T^Y+\Delta T_{xx}\rangle_{-a}$, $D_g^{corr}=-\frac1\tau[G+\int\Delta g_x\,dx]$ (трапеции по узлам $E$) и
+$R_{corr}=D_T^{corr}-D_g^{corr}$ (столбцы `D_T_corr, D_g_corr, R_corr`; в `pulses.csv` — `impulse_corr, dG_corr, R_corr`).
+
+**Как читать.** Если теория меняет $T_{ik}$ в вакууме, но не $g$, то $R_{corr}=\langle\Delta T(a)-\Delta T(-a)\rangle\ne0$: это и есть предсказанная
+«опора на вакуум». Её нужно проверить на сходимость по $N$, `n_newton`, `dt_frac` и на устойчивость к длине окна (в отличие от $D_g$, она не должна
+убывать как $1/\tau$). Если вместе с $\Delta T$ вводится согласованная $\Delta g$ ($\partial_t\Delta g+\partial_x\Delta T=0$ на решениях), то $R_{corr}\to0$ и средний
+толчок снова ограничен $|G+\int\Delta g|/\tau$.
+
+### 12.7. Команды (docker) и что смотреть
+
+```bash
+./docker/run.sh make && ./docker/run.sh make test      # + tests/test_gap_identity.py
+./docker/run.sh bash saw_test.sh                        # sine / saw / saw_rev при равной P_src (N=160, ~30 мин)
+./docker/run.sh env N=80 NHYST=201 NPER=200 bash saw_test.sh   # быстрый вариант
+./docker/run.sh bash pulse_test.sh                      # накачка->затухание, N = 80 160 320
+./docker/run.sh env NS="80 160" NHYST=201 bash pulse_test.sh
+./docker/run.sh python3 plot.py out/saw_test_N160/saw   # + periods_gap.png; для PULSE -- pulses.png
+```
+* `make test` → `test_gap_identity`: 1) numpy $\max|R|/$масштаб $<10^{-13}$ (ожидается $\sim10^{-16}$); 2) формы сигнала;
+  3) `./mendrive` против numpy: $|D_T-\text{numpy}|,|D_g-\text{numpy}|<10^{-8}$ от масштаба, $\max|R|/$масштаб (long double) $<10^{-12}$;
+  4) умолчания: побайтное совпадение файлов при `gap_diag=0`, прежние 12 столбцов `periods.csv` и строки `summary.txt` при `gap_diag=1`.
+  `compare_ctypes.py` по-прежнему сравнивает ядро с исходным `../mendrive_core.cpp`.
+* Вывод `./mendrive`: `[gap] узлы зазора ... точное тождество: да`; в конце `[main] GAP: D_T=... D_g=... R=... |R|/scale=... dTxx(старый)-D_T=... Н/кВт(с c)=...`.
+* `saw_test.sh` → `out/saw_test_N*/saw_table.txt` со столбцами $P_{src}$, $P_{diss}$, $P_{num}$, `dTxx`, $D_T$, $D_g$, $R$, $|R|/|D_T|$, $|R|/$масштаб, `dTxx-D_T`, $2\max|G|/\tau$, Н/кВт.
+  Критерии сигнала:
+  1. $|R|/$масштаб $<10^{-10}$ (иначе ошибка учёта; при `gap_exact=1` $R$ — только округление);
+  2. смена знака $D_T$ при saw ↔ saw_rev (с оговоркой §12.3);
+  3. $|D_T(\text{sine})|\ll|D_T(\text{saw})|$;
+  4. $|D_T|>3\cdot2\max|G|/\tau$ — граница для ограниченного поля, без её превышения $D_T$ — просто $-[G]/\tau$;
+  5. сходимость по $N$ и `n_newton`.
+
+  Для максвелловой формы теория предсказывает: 4 не выполнится, $D_T\to0$ при росте окна, а `dTxx-D_T` ≈ прежний `dTxx_avg` (погрешность оценки).
+* `pulse_test.sh` → `out/pulse_test/pulse_table.txt`: по циклам `impulse`, `impulse_old`, `dG`, `R/масшт.`, `W_конец/W_max`; средние по циклам; порядок сходимости
+  $p=\log_2|I(N)|/|I(2N)|$. Ожидается `impulse` $=-$`dG` и $\to0$ вместе с $W_{\rm конец}$, а `impulse_old` $\ne0$ с $p\approx2$.
+
+### 12.8. Совместимость
+
+* `src_waveform=sine`, `src_time_reverse=0`, `src_cycles=0` (умолчания): источник считается прежней формулой `amp*ramp*sin(omega0*t)`, ядро совпадает
+  с исходным бит-в-бит (`compare_ctypes.py`, C API не менялся). Параметры WAVE/PULSE имеют kind 2: в сигнатуру чекпойнта они попадают,
+  только если отличаются от умолчания, поэтому старые чекпойнты продолжаются (`--resume`).
+* GAP-диагностика на динамику не влияет. `gap_diag=0` даёт побайтно прежние `periods.csv`/`summary.txt`. При `gap_diag=1` в конец добавлены столбцы и строки,
+  прежние значения те же. Состояние диагностики пишется в конец `checkpoint.bin` блоком `GAPD`. Из старого чекпойнта (без блока) текущие период, окно
+  и цикл диагностики выводятся как NaN, последующие — нормально. `gap_diag` между запуском и `--resume` не менять (заголовок `periods.csv`).
+* `fdtd1d_ref.py`: FIX — при `src_sigma_fix=0` `Cj_e` был скаляром, и срез `Cj_e[1:N]` падал. Добавлены `Waveform`, `pulse_envelope`,
+  `gap_nodes`, `gap_momentum`, `gap_flux`, `txx_old`, `run_gap`. Прежний API тот же.
+* Копии файлов до изменений — `backup_before_gap_diag/`.

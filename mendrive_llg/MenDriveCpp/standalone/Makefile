@@ -6,6 +6,7 @@
 #   make reflib     -> libmendrive_ref.*   (ИСХОДНОЕ ../mendrive_core.cpp -- для сравнения)
 #   make test       -> сравнение с исходным ctypes-путём + проверка новых мод и экспорта полей (python3 + numpy)
 #   make test-fields-> только новые моды (MODE) и экспорт полей (FIELDS): tests/test_fields_linear.py
+#   make test-gap   -> GAP/WAVE/PULSE: тождество импульса в зазоре, формы сигнала (tests/test_gap_identity.py)
 #   make smoke      -> smoke-тест Preisach2D, замер памяти, проверка --resume
 #   make plot       -> прогон с экспортом полей + графики (CFG=..., OUT=..., ARGS="key=val ...")
 #   make plot-linear-> линейный эталон TE + сравнение с точным решением
@@ -36,7 +37,7 @@ else
   OMPLIBS   = -fopenmp
 endif
 
-.PHONY: all omp lib reflib test test-fields smoke plot plot-linear clean
+.PHONY: all omp lib reflib test test-fields test-gap smoke plot plot-linear clean
 
 all: mendrive
 
@@ -57,6 +58,11 @@ libmendrive_ref.$(SHLIB_EXT): ../mendrive_core.cpp
 test: mendrive lib reflib
 	python3 tests/compare_ctypes.py
 	python3 tests/test_fields_linear.py
+	python3 tests/test_gap_identity.py
+
+# GAP/WAVE/PULSE: тождество импульса в зазоре, формы сигнала, импульсный режим (README §12)
+test-gap: mendrive
+	python3 tests/test_gap_identity.py
 
 test-fields: mendrive
 	python3 tests/test_fields_linear.py

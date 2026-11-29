@@ -11,6 +11,12 @@
 //                (соответствие driving_mode ноутбуков MenDrive_qnm*.ipynb), феррит 'Linear',
 //                eps/mu стенок, фаза источника. При параметрах по умолчанию старые режимы
 //                считают ТЕ ЖЕ числа (бит-в-бит), что исходное ядро.
+//   // GAP:  -- диагностика тождества импульса в вакуумном зазоре (точное дискретное
+//                тождество схемы Йи, хук поправки тензора extra_stress_xx); на динамику не влияет;
+//   // WAVE: -- форма сигнала источника (src_waveform = sine | saw | saw_rev | square_asym | harm2);
+//   // PULSE:-- режим накачка -> затухание (src_on_periods, src_off_periods, src_cycles).
+//                При src_waveform=sine, src_time_reverse=0, src_cycles=0 (по умолчанию) источник
+//                считается прежней формулой amp*ramp*sin(w t) -- бит-в-бит.
 //
 // Этот файл можно:
 //   (а) включить в main.cpp (#include "mendrive_core.cpp") -- автономная программа;
@@ -88,6 +94,12 @@ static inline bool exc_is_right(int e)    { return e == EXC_JM_Z_RIGHT || e == E
 // je_y, jm_z -> TE; je_z, jm_y -> TM
 static inline int exc_polarization(int e) { return (exc_is_magnetic(e) == exc_is_z(e)) ? POL_TE : POL_TM; }
 
+// WAVE: формы сигнала источника и нормировка (README §12.3).
+enum { WF_SINE = 0, WF_SAW = 1, WF_SAW_REV = 2, WF_SQUARE_ASYM = 3, WF_HARM2 = 4 };
+enum { NORM_RMS = 0, NORM_PEAK = 1 };
+// GAP: выбор поправки тензора в диагностике зазора (README §12.6).
+enum { TC_NONE = 0, TC_USER = 1 };
+
 // MODE: дополнительные параметры (по умолчанию -- поведение исходного ядра).
 struct ModeOptions {
     int polarization = POL_BOTH;      // POL_BOTH = как в исходном ядре (обновляются все 4 компоненты)
@@ -96,6 +108,18 @@ struct ModeOptions {
     long double eps_left = 1.0, eps_ferrite = 1.0;   // диэлектрическая проницаемость стенок
     long double mu_yy_lin = 1.0;      // mu для Hy в феррите (JA/Preisach/Preisach2D/Linear; в LLG/Hybrid Hy через dMy/dt)
     long double mu_zz_lin = 1.0;      // mu для Hz в феррите (только Linear)
+    // WAVE: форма сигнала j(t) = amp*ramp*w(w0 t); по умолчанию w = sin (прежняя формула бит-в-бит)
+    int src_waveform = WF_SINE;       // WF_SINE | WF_SAW | WF_SAW_REV | WF_SQUARE_ASYM | WF_HARM2
+    int src_norm = NORM_RMS;          // NORM_RMS: rms(w) = 1/sqrt(2) (как у sin); NORM_PEAK: max|w| = 1
+    long double src_edge = 0.05;      // ширина сглаживания фронтов (доля периода), 0 = разрыв
+    long double src_duty = 0.5;       // square_asym: доля периода с положительным уровнем
+    int src_time_reverse = 0;         // 1: w(phi) -> w(-phi) (обращение времени формы)
+    long double src_h2 = 0.5;         // harm2: w = sin(phi) + h2*sin(2 phi + h2_phase)
+    long double src_h2_phase = 0.78539816339744830962L;
+    // PULSE: циклы «накачка src_on_periods периодов -> пауза src_off_periods», всего src_cycles
+    long double src_on_periods = 0.0, src_off_periods = 0.0;
+    long double src_pulse_edge = 1.0; // длительность гладкого фронта огибающей, периодов
+    int src_cycles = 0;               // 0 = режим выключен (огибающая = прежний ramp)
 };
 
 // FIX: алгоритм хранения состояния Preisach2D.
@@ -636,6 +660,41 @@ static bool ck_write_pod(FILE* f, const T& x) { return fwrite(&x, sizeof(T), 1, 
 template <class T>
 static bool ck_read_pod(FILE* f, T& x) { return fread(&x, sizeof(T), 1, f) == 1; }
 
+// ----------------------------------------------------------------------------
+// GAP: хук поправки тензора напряжений (README §12.6).
+// Поля в узле A-сетки i на границе зазора (side = +1: x = +a, -1: x = -a; side = 0 -- внутренний
+// узел, используется для поправки плотности импульса) в момент t = t_n (после шага):
+//   E    = E^n                                 (узел, время t)
+//   H    = (H^{n-1/2} + H^{n+1/2})/2, среднее двух соседних B-узлов (узел, время t)
+//   dE/dt = (E^n - E^{n-1})/dt                 (время t - dt/2)
+//   dH/dt = (H^{n+1/2} - H^{n-1/2})/dt         (среднее по соседним B-узлам, время t)
+// (здесь индексы времени отсчитаны от t: в коде после шага E -> t, H -> t + dt/2.)
+// ----------------------------------------------------------------------------
+struct GapPointFields {
+    int side; long double x, t, dt;
+    long double Ey, Ez, Hy, Hz;
+    long double dEy_dt, dEz_dt, dHy_dt, dHz_dt;
+};
+// GAP: поправка Delta T_xx (поток импульса) в точке; по умолчанию 0.
+static inline long double extra_stress_xx(const GapPointFields& q, int tensor_correction) {
+    if (tensor_correction != TC_USER) return 0.0;
+    // TODO(user): подставить Delta T_xx(E, H, dE/dt, dH/dt) из результата теоретической задачи
+    //   ponderomotive_forces/NOTE_delta_T_dynamic_2026-11-29.md (вывод Delta_ik).
+    //   Единицы кода: c = 1, гауссовы поля; T_xx = (E^2 + H^2)/(8 pi). Например, для члена вида
+    //   alpha * (E x dH/dt)_x:  return alpha * (q.Ey*q.dHz_dt - q.Ez*q.dHy_dt) / (8*M_PI);
+    (void)q;
+    return 0.0;
+}
+// GAP: поправка Delta g_x плотности импульса (интегрируется по зазору); по умолчанию 0.
+// Если теория меняет T_ik в вакууме, то для сохранения d/dt int g + [T_xx] = 0 должна меняться и g;
+// диагностика считает R_corr = D_T_corr - D_g_corr с обеими поправками.
+static inline long double extra_momentum_x(const GapPointFields& q, int tensor_correction) {
+    if (tensor_correction != TC_USER) return 0.0;
+    // TODO(user): Delta g_x из ponderomotive_forces/NOTE_delta_T_dynamic_2026-11-29.md.
+    (void)q;
+    return 0.0;
+}
+
 struct MenDriveSim {
     int N;
     long double a, h_l, h_r, dx, dt;
@@ -693,6 +752,13 @@ struct MenDriveSim {
     std::vector<long double> Chy_a, Chy_b, Chz_a, Chz_b;            // Hy: все ячейки; Hz: Linear-феррит
     std::vector<long double> j_e_z_A, j_m_y_B;                      // новые компоненты токов
     std::vector<long double> mu_yy_B, mu_zz_B, eps_A;               // DIAG/FIELDS: проницаемости на сетках
+    // WAVE/PULSE
+    bool wf_custom = false;      // false -> прежняя формула sin (бит-в-бит)
+    long double wf_scale = 1.0;  // нормировка формы (rms или peak)
+    long double wf_rms = 0.0, wf_peak = 0.0, wf_mean = 0.0;   // после нормировки (для печати)
+    // GAP
+    int gap_iL = 0, gap_iR = 0;  // узлы A-сетки -- границы зазора для точного тождества
+    bool gap_exact = false;      // все узлы [gap_iL, gap_iR] -- вакуум (Ca=1, без источника)
 
     // bias_orientation: 0='none', 1='x', 2='y', 3='z', 4='parallel'
     MenDriveSim(int N_, long double a_, long double h_l_, long double h_r_, long double dt_frac,
@@ -838,7 +904,174 @@ struct MenDriveSim {
         Hz_new.assign(N, 0.0); Hy_new.assign(N, 0.0);
         p_cell.assign(n_fer, 0.0); pnum_cell.assign(n_fer, 0.0);
         if (n_threads > 1) pool.reset(new ParallelPool(n_threads));
+        setup_waveform();   // WAVE/PULSE (проверка параметров, нормировка формы)
+        gap_setup();        // GAP (на динамику не влияет)
         reset_state();
+    }
+
+    // ------------------------------------------------------------------------
+    // WAVE: форма сигнала источника.
+    //   w(phi) = wf_scale * raw(u),  u = phi/(2 pi) mod 1,  rev: u -> (-u) mod 1  (w(-phi)).
+    //   sine:        raw = sin(2 pi u)
+    //   saw:         raw = 2 u_c (u_c = u в [-1/2, 1/2)), сброс +1 -> -1 у u_c = +-1/2 сглажен на ширине
+    //                e = src_edge нечётным кубическим сплайном p(v) = (e - 3/2) v + v^3/2, v in [-1, 1]
+    //                (непрерывны значение и наклон 2). raw(-u) = -raw(u) -- форма нечётна.
+    //   saw_rev:     saw с обращением времени: w_rev(phi) = w_saw(-phi) (точно, тем же кодом).
+    //   square_asym: уровни +(1-d) на доле d периода и -d на остальной (среднее 0), фронты --
+    //                приподнятый косинус ширины e (антисимметричен -> среднее остаётся 0).
+    //   harm2:       raw = sin(2 pi u) + h2 sin(4 pi u + psi) -- для psi != 0, pi/2 ... обращение
+    //                времени НЕ сводится к сдвигу/смене знака (в отличие от saw, см. README §12.3).
+    //   Нормировка: NORM_RMS -> rms(w) = 1/sqrt(2) (как у sin при той же amp); NORM_PEAK -> max|w| = 1.
+    // ------------------------------------------------------------------------
+    static inline long double smooth_step(long double x) {   // 0 -> 1 на [0,1], S(x) + S(1-x) = 1
+        if (x <= 0) return 0.0;
+        if (x >= 1) return 1.0;
+        return 0.5L - 0.5L * std::cos((long double)M_PI * x);
+    }
+    long double src_wave_raw(long double u) const {
+        const long double e = mo.src_edge;
+        switch (mo.src_waveform) {
+        case WF_SAW: case WF_SAW_REV: {
+            const long double uc = u - std::floor(u + 0.5L);
+            const long double hh = 0.5L - 0.5L * e;
+            if (!(e > 0) || std::fabs(uc) <= hh) return 2 * uc;
+            const long double v = (uc > 0) ? (uc - 0.5L) / (0.5L * e) : (uc + 0.5L) / (0.5L * e);
+            return (e - 1.5L) * v + 0.5L * v * v * v;
+        }
+        case WF_SQUARE_ASYM: {
+            const long double d = mo.src_duty, A = 1 - d, B = d;
+            const long double u0 = u - std::floor(u + 0.5L);               // до фронта роста (u = 0)
+            const long double u1 = (u - d) - std::floor(u - d + 0.5L);     // до фронта спада (u = d)
+            long double on;
+            if (e > 0 && std::fabs(u0) < 0.5L * e) on = smooth_step((u0 + 0.5L * e) / e);
+            else if (e > 0 && std::fabs(u1) < 0.5L * e) on = 1 - smooth_step((u1 + 0.5L * e) / e);
+            else on = (u < d) ? 1.0L : 0.0L;
+            return -B + (A + B) * on;
+        }
+        case WF_HARM2:
+            return std::sin(2 * (long double)M_PI * u) + mo.src_h2 * std::sin(4 * (long double)M_PI * u + mo.src_h2_phase);
+        default:
+            return std::sin(2 * (long double)M_PI * u);
+        }
+    }
+    long double src_wave(long double phi) const {
+        long double u = phi / (2 * (long double)M_PI); u -= std::floor(u);
+        const bool rev = (mo.src_time_reverse != 0) != (mo.src_waveform == WF_SAW_REV);
+        if (rev) { u = -u; u -= std::floor(u); }
+        return wf_scale * src_wave_raw(u);
+    }
+    // PULSE: огибающая: в каждом цикле длины (on+off)*T -- накачка на [0, on*T) с гладкими фронтами
+    // S(tau/Te)*S((on*T - tau)/Te), Te = min(src_pulse_edge*T, on*T/2); после src_cycles циклов -- 0.
+    long double pulse_envelope(long double t_, long double T) const {
+        const long double Ton = mo.src_on_periods * T, Tc = (mo.src_on_periods + mo.src_off_periods) * T;
+        const long double c = std::floor(t_ / Tc);
+        if (c < 0 || c >= (long double)mo.src_cycles) return 0.0;
+        const long double tau = t_ - c * Tc;
+        if (tau >= Ton) return 0.0;
+        const long double Te = std::min(mo.src_pulse_edge * T, (long double)0.5 * Ton);
+        return smooth_step(tau / Te) * smooth_step((Ton - tau) / Te);
+    }
+    void setup_waveform() {
+        if (mo.src_waveform < WF_SINE || mo.src_waveform > WF_HARM2) throw std::invalid_argument("неизвестный src_waveform");
+        if (mo.src_norm != NORM_RMS && mo.src_norm != NORM_PEAK) throw std::invalid_argument("неизвестный src_norm");
+        if (!(mo.src_edge >= 0) || !(mo.src_edge < 0.5)) throw std::invalid_argument("src_edge должна быть в [0, 0.5)");
+        if (mo.src_waveform == WF_SQUARE_ASYM) {
+            if (!(mo.src_duty > 0) || !(mo.src_duty < 1)) throw std::invalid_argument("src_duty должна быть в (0, 1)");
+            if (!(mo.src_edge < std::min(mo.src_duty, 1 - mo.src_duty)))
+                throw std::invalid_argument("square_asym: src_edge должна быть < min(src_duty, 1 - src_duty)");
+        }
+        if (mo.src_cycles < 0) throw std::invalid_argument("src_cycles должно быть >= 0");
+        if (mo.src_cycles > 0 && (!(mo.src_on_periods > 0) || !(mo.src_off_periods >= 0) || !(mo.src_pulse_edge > 0)))
+            throw std::invalid_argument("PULSE: нужно src_on_periods > 0, src_off_periods >= 0, src_pulse_edge > 0");
+        if (mo.src_k_phase != 0 && (mo.src_waveform != WF_SINE || mo.src_time_reverse != 0))
+            throw std::invalid_argument("src_waveform != sine (или src_time_reverse) пока не совместимы с src_k_phase != 0");
+        wf_custom = (mo.src_waveform != WF_SINE) || (mo.src_time_reverse != 0) || (mo.src_cycles > 0);
+        wf_scale = 1.0;
+        const int M = 1 << 16;
+        auto stats = [&](long double& rms, long double& peak, long double& mean) {
+            long double s2 = 0, mx = 0, sm = 0;
+            for (int k = 0; k < M; ++k) {
+                const long double w = src_wave_raw((k + 0.5L) / M);
+                s2 += w * w; sm += w; mx = std::max(mx, (long double)std::fabs(w));
+            }
+            rms = std::sqrt(s2 / M); peak = mx; mean = sm / M;
+        };
+        long double rms = 1 / std::sqrt((long double)2), peak = 1, mean = 0;   // sin: без выборки (скан создаёт сотни sim)
+        if (mo.src_waveform != WF_SINE) {
+            stats(rms, peak, mean);
+            if (!(peak > 0) || !(rms > 0)) throw std::invalid_argument("src_waveform: нулевая форма");
+            wf_scale = (mo.src_norm == NORM_PEAK) ? 1 / peak : (1 / std::sqrt((long double)2)) / rms;
+        }
+        wf_rms = wf_scale * rms; wf_peak = wf_scale * peak; wf_mean = wf_scale * mean;
+    }
+
+    // ------------------------------------------------------------------------
+    // GAP: точное дискретное тождество импульса в вакуумном зазоре (README §12.1--12.2).
+    // В вакууме схема (c = 1, lam = dt/dx; TE, TM -- аналогично со знаками ниже)
+    //   E_i^{n+1} = E_i^n - lam (H_{i+1/2}^{n+1/2} - H_{i-1/2}^{n+1/2}),
+    //   H_{i+1/2}^{n+3/2} = H_{i+1/2}^{n+1/2} - lam (E_{i+1}^{n+1} - E_i^{n+1})
+    // сохраняет ТОЧНО (алгебраически, до округления) величину
+    //   G^n = dx/(4 pi) * sum_{k=iL}^{iR-1} [ Hz_{k+1/2}^{n+1/2} (Ey_k^n + Ey_{k+1}^n)
+    //                                       - Hy_{k+1/2}^{n+1/2} (Ez_k^n + Ez_{k+1}^n) ] / 2
+    // с потоком через узел i (интервал шага n -> n+1)
+    //   T^Y_i = [ (Ey_i^{n+1})^2 + (Ez_i^{n+1})^2 + Hz_{i-1/2}^{n+1/2} Hz_{i+1/2}^{n+1/2}
+    //                                             + Hy_{i-1/2}^{n+1/2} Hy_{i+1/2}^{n+1/2} ] / (8 pi):
+    //   G^{n+1} - G^n = -dt (T^Y_iR - T^Y_iL).
+    // В коде после шага E хранит E^{n+1}, H -- H^{n+3/2}, а *_new (после swap) -- H^{n+1/2}:
+    // gap_momentum() = G по текущему состоянию, gap_flux(i) = T^Y_i за только что сделанный шаг.
+    // Требование: все E-узлы [iL, iR] и H-узлы [iL, iR-1] -- вакуум (Ca = 1, Cb = lam, без источника).
+    // Если узел iL_A / iR_A (ближайший к -a / +a) попал в стенку, граница сдвигается внутрь.
+    // ------------------------------------------------------------------------
+    void gap_setup() {
+        auto vacE = [&](int i) {
+            return i >= 1 && i <= N - 1 && !leftA[i] && !rightA[i] && sigma_e_profile[i] == 0 && eps_A[i] == 1
+                   && Ca_e[i] == 1 && src_A_c[i] == 0 && src_A_s[i] == 0;
+        };
+        auto vacH = [&](int k) {
+            return k >= 0 && k < N && !leftB[k] && !rightB[k] && src_B_c[k] == 0 && src_B_s[k] == 0
+                   && Chy_a[k] == 1 && Chy_b[k] == dt && Chz_a[k] == 1 && Chz_b[k] == dt;
+        };
+        gap_iL = iL_A; gap_iR = iR_A;
+        while (gap_iL < gap_iR && !vacE(gap_iL)) ++gap_iL;
+        while (gap_iR > gap_iL && !vacE(gap_iR)) --gap_iR;
+        gap_exact = gap_iR > gap_iL;
+        for (int i = gap_iL; gap_exact && i <= gap_iR; ++i) gap_exact = vacE(i);
+        for (int k = gap_iL; gap_exact && k < gap_iR; ++k) gap_exact = vacH(k);
+    }
+    long double gap_momentum() const {
+        long double G = 0.0;
+        for (int k = gap_iL; k < gap_iR; ++k)
+            G += Hz[k] * (Ey[k] + Ey[k+1]) - Hy[k] * (Ez[k] + Ez[k+1]);
+        return G * 0.5L * dx / (4 * M_PI);
+    }
+    long double gap_flux(int i) const {
+        return (Ey[i]*Ey[i] + Ez[i]*Ez[i] + Hz_new[i-1]*Hz_new[i] + Hy_new[i-1]*Hy_new[i]) / (8 * M_PI);
+    }
+    GapPointFields gap_point(int i, int side) const {
+        GapPointFields q;
+        q.side = side; q.x = xA[i]; q.t = t; q.dt = dt;
+        q.Ey = Ey[i]; q.Ez = Ez[i];
+        q.Hy = 0.25L * (Hy[i-1] + Hy[i] + Hy_new[i-1] + Hy_new[i]);
+        q.Hz = 0.25L * (Hz[i-1] + Hz[i] + Hz_new[i-1] + Hz_new[i]);
+        q.dEy_dt = (Ey[i] - Ey_new[i]) / dt;
+        q.dEz_dt = (Ez[i] - Ez_new[i]) / dt;
+        q.dHy_dt = 0.5L * ((Hy[i-1] + Hy[i]) - (Hy_new[i-1] + Hy_new[i])) / dt;
+        q.dHz_dt = 0.5L * ((Hz[i-1] + Hz[i]) - (Hz_new[i-1] + Hz_new[i])) / dt;
+        return q;
+    }
+    // GAP: Delta T_xx в граничном узле (хук extra_stress_xx)
+    long double gap_extra_T(int i, int side, int tc) const {
+        return (tc == TC_NONE) ? 0.0L : extra_stress_xx(gap_point(i, side), tc);
+    }
+    // GAP: int Delta g_x dx по зазору (трапеции по E-узлам; хук extra_momentum_x)
+    long double gap_extra_momentum(int tc) const {
+        if (tc == TC_NONE) return 0.0;
+        long double G = 0.0;
+        for (int i = gap_iL; i <= gap_iR; ++i) {
+            const long double w = (i == gap_iL || i == gap_iR) ? 0.5L : 1.0L;
+            G += w * extra_momentum_x(gap_point(i, 0), tc);
+        }
+        return G * dx;
     }
 
     // MODE: выбор активной пары компонент (бывший TODO в reset_state).
@@ -946,7 +1179,10 @@ struct MenDriveSim {
 
     long double step_once(long double omega0, long double amp, long double ramp_periods, long double T) {
         long double ramp = std::min((long double)1.0, t / (ramp_periods * T));
-        long double s = amp * ramp * std::sin(omega0 * t);
+        // WAVE/PULSE: по умолчанию (wf_custom = false) -- прежняя формула (бит-в-бит). В импульсном
+        // режиме огибающая pulse_envelope заменяет ramp (ramp_periods не используется).
+        if (wf_custom && mo.src_cycles > 0) ramp = pulse_envelope(t, T);
+        long double s = wf_custom ? amp * ramp * src_wave(omega0 * t) : amp * ramp * std::sin(omega0 * t);
         // MODE: источник пишется только в «свой» массив тока (остальные три тождественно 0 с
         // reset_state). Каждый шаг активный массив перезаписывается ЦЕЛИКОМ (вне стенки
         // огибающая = 0), поэтому прежнее std::fill не нужно (PERF; значения те же).

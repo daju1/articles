@@ -70,6 +70,19 @@ static const ParamDef PARAMS[] = {
     {"eps_ferrite",     "1",        2, "диэлектрическая проницаемость феррита (в ноутбуках epsilon_r = 16)"},
     {"mu_yy_lin",       "1",        2, "mu для Hy в феррите (JA/Preisach/Preisach2D/Linear; в ноутбуках mu_r_yy)"},
     {"mu_zz_lin",       "1",        2, "mu для Hz в феррите (только Linear; в ноутбуках mu_r_zz)"},
+    // --- WAVE/PULSE: форма сигнала источника и режим накачка -> затухание (README §12.3--12.4).
+    //     Умолчания дают прежнюю формулу amp*ramp*sin(omega0 t) бит-в-бит.
+    {"src_waveform",    "sine",     2, "sine | saw | saw_rev | square_asym | harm2 -- форма j(t) (README §12.3)"},
+    {"src_norm",        "rms",      2, "rms: rms(w) = 1/sqrt(2) как у sin при той же amp | peak: max|w| = 1"},
+    {"src_edge",        "0.05",     2, "ширина гладких фронтов (saw, square_asym), доля периода; 0 = разрыв"},
+    {"src_duty",        "0.5",      2, "square_asym: доля периода с положительным уровнем (0..1)"},
+    {"src_time_reverse","0",        2, "1 = обращение времени формы w(phi) -> w(-phi) (saw_rev = saw + обращение)"},
+    {"src_h2",          "0.5",      2, "harm2: w = sin(phi) + src_h2*sin(2 phi + src_h2_phase)"},
+    {"src_h2_phase",    "0.7853981633974483", 2, "harm2: фаза второй гармоники, рад"},
+    {"src_cycles",      "0",        2, "PULSE: число циклов накачки (0 = выкл.); огибающая заменяет ramp_periods"},
+    {"src_on_periods",  "0",        2, "PULSE: накачка в цикле, периодов"},
+    {"src_off_periods", "0",        2, "PULSE: пауза (свободное затухание) в цикле, периодов"},
+    {"src_pulse_edge",  "1",        2, "PULSE: длительность гладкого фронта огибающей, периодов"},
     {"bias_orientation","x",        0, "none | x | y | z | parallel"},
     {"H0_bias",         "4.0",      0, "поле подмагничивания"},
     {"sigma_m_leak",    "3.0",      0, "магнитная утечка JA/Hybrid"},
@@ -133,6 +146,9 @@ static const ParamDef PARAMS[] = {
     {"fields_harm_normalize","none",3, "none | source: разделить на комплексную амплитуду источника j0 (= i*amp при minus)"},
     {"fields_every_x",  "1",        3, "прореживание узлов по x в CSV полей"},
     // --- служебные
+    // --- GAP: диагностика тождества импульса в вакуумном зазоре (README §12); на динамику не влияет
+    {"gap_diag",        "1",        1, "1 = D_T, D_g, R_gap в periods.csv и summary.txt; 0 = файлы в точности как раньше"},
+    {"tensor_correction","none",    1, "none | user -- поправка Delta T_xx, Delta g_x (хуки extra_stress_xx / extra_momentum_x)"},
     {"threads",         "1",        1, "потоков (ячейки феррита в прогоне; частоты в скане)"},
     {"checkpoint_every_periods","100", 1, "чекпойнт каждые K периодов"},
     {"checkpoint_every_sec","1800", 1, "...и не реже, чем раз в S секунд"},
@@ -232,6 +248,17 @@ static int bias_code(const Config& c) {
 static int pr2d_algo_code(const Config& c) {
     return code_of(c.s("pr2d_algo"), {{"bits", PR2D_BITS}, {"rows", PR2D_ROWS}}, "pr2d_algo");
 }
+// WAVE/GAP
+static int waveform_code(const Config& c) {
+    return code_of(c.s("src_waveform"), {{"sine", WF_SINE}, {"saw", WF_SAW}, {"saw_rev", WF_SAW_REV},
+                   {"square_asym", WF_SQUARE_ASYM}, {"harm2", WF_HARM2}}, "src_waveform");
+}
+static int norm_code(const Config& c) {
+    return code_of(c.s("src_norm"), {{"rms", NORM_RMS}, {"peak", NORM_PEAK}}, "src_norm");
+}
+static int tensor_code(const Config& c) {
+    return code_of(c.s("tensor_correction"), {{"none", TC_NONE}, {"user", TC_USER}}, "tensor_correction");
+}
 static int effective_n_hyst(const Config& c) {
     long long n = c.i("n_hyst_pr");
     if (ferrite_code(c) == Preisach2D && c.i("n_grid") > 0) n = c.i("n_grid");
@@ -246,6 +273,14 @@ static std::unique_ptr<MenDriveSim> make_sim(const Config& c, int threads) {
     mo.src_sigma_fix = (int)c.i("src_sigma_fix");
     mo.eps_left = c.d("eps_left"); mo.eps_ferrite = c.d("eps_ferrite");
     mo.mu_yy_lin = c.d("mu_yy_lin"); mo.mu_zz_lin = c.d("mu_zz_lin");
+    // WAVE/PULSE
+    mo.src_waveform = waveform_code(c); mo.src_norm = norm_code(c);
+    mo.src_edge = c.d("src_edge"); mo.src_duty = c.d("src_duty");
+    mo.src_time_reverse = (int)c.i("src_time_reverse");
+    mo.src_h2 = c.d("src_h2"); mo.src_h2_phase = c.d("src_h2_phase");
+    mo.src_cycles = (int)c.i("src_cycles");
+    mo.src_on_periods = c.d("src_on_periods"); mo.src_off_periods = c.d("src_off_periods");
+    mo.src_pulse_edge = c.d("src_pulse_edge");
     return std::unique_ptr<MenDriveSim>(new MenDriveSim(
         (int)c.i("N"), c.d("a"), c.d("h_l"), c.d("h_r"), c.d("dt_frac"),
         excitation_code(c), ferrite_code(c), bias_code(c), c.d("H0_bias"),
@@ -507,12 +542,56 @@ static bool load_run(FILE* f, RunState& R) {
               && ck_read_vec(f, R.fft_zi);
 }
 
+// ============================================================================
+// GAP/PULSE: накопители диагностики зазора (long double, Кэхэн). Пишутся в чекпойнт ОТДЕЛЬНЫМ
+// блоком 'GAPD' в конце файла: старые чекпойнты (без блока) читаются, диагностика текущего
+// незавершённого периода/окна/цикла тогда помечается недействительной (NaN).
+// ============================================================================
+struct KahanL {
+    long double s = 0.0L, c = 0.0L;
+    void add(long double x) { long double y = x - c; long double t = s + y; c = (t - s) - y; s = t; }
+};
+struct GapState {
+    int32_t blk_valid = 0, win_valid = 0, cyc_valid = 0, pad_ = 0;
+    long double G_blk0 = 0, Gx_blk0 = 0, G_win0 = 0, Gx_win0 = 0, G_cyc0 = 0, Gx_cyc0 = 0;
+    KahanL b_DT, b_DTc, b_sc;                 // период: sum T^Y(iR)-T^Y(iL), то же с поправкой, |T^Y(iR)|+|T^Y(iL)|
+    KahanL w_DT, w_DTc, w_sc;                 // окно усреднения (last_frac)
+    long double Rrel_max = 0;                 // max |R|/scale по периодам
+    // PULSE: текущий цикл (интегралы по времени)
+    KahanL c_imp, c_imp_old, c_impc, c_sc, c_Esrc, c_Ediss, c_Enum;
+    int64_t cycles_done = 0, src_n = 0;
+    KahanL cum_imp, cum_imp_old, cum_dG;      // все завершённые циклы
+    KahanL src_imp, src_imp_old, src_dG, src_R, src_impc, src_Esrc, src_Ediss;   // циклы с накачкой
+    long double Rimp_rel_max = 0;
+    uint64_t pul_bytes = 0;
+};
+static const char GAP_MAGIC[4] = {'G', 'A', 'P', 'D'};
+static const long double C_LIGHT = 2.99792458e10L;   // см/с: Н/кВт = 1e5*F/(c*P_src) (README §12.5)
+static const char* GAP_COLS = ",D_T,D_g,R_gap,R_rel,dTxx_minus_D_T,D_T_corr,D_g_corr,R_corr,G_gap";
+static const char* PUL_COLS = "cycle,t_end,src_on,valid,impulse,impulse_old,dG,R_imp,R_rel,impulse_corr,dG_corr,R_corr,"
+                              "E_src,E_diss,E_num,W_field_end,G_end,cum_impulse,cum_impulse_old,N_s_per_kJ";
+static bool save_gap(FILE* f, const GapState& g) {
+    const uint32_t sz = sizeof(GapState);
+    return fwrite(GAP_MAGIC, 1, 4, f) == 4 && ck_write_pod(f, sz) && ck_write_pod(f, g);
+}
+static bool load_gap(FILE* f, GapState& g) {
+    char mg[4]; uint32_t sz = 0;
+    if (fread(mg, 1, 4, f) != 4 || std::memcmp(mg, GAP_MAGIC, 4) != 0) return false;
+    if (!ck_read_pod(f, sz) || sz != sizeof(GapState)) return false;
+    GapState tmp;
+    if (!ck_read_pod(f, tmp)) return false;
+    g = tmp;
+    return true;
+}
+
 static const char CK_MAGIC[8] = {'M', 'D', 'C', 'K', 'P', 'T', '0', '1'};
 
 static void write_checkpoint(const fs::path& path, const std::string& sig, RunState& R,
-                             const MenDriveSim& sim, FILE* fper, FILE* fts) {
+                             const MenDriveSim& sim, FILE* fper, FILE* fts,
+                             GapState* gs = nullptr, FILE* fpul = nullptr) {
     if (fper) { fflush(fper); R.per_bytes = (uint64_t)ftell(fper); }
     if (fts)  { fflush(fts);  R.ts_bytes = (uint64_t)ftell(fts); }
+    if (gs && fpul) { fflush(fpul); gs->pul_bytes = (uint64_t)ftell(fpul); }   // PULSE
     const fs::path tmp = path.string() + ".tmp";
     FILE* f = fopen(tmp.string().c_str(), "wb");
     if (!f) { fprintf(stderr, "ВНИМАНИЕ: не удалось записать чекпойнт %s\n", tmp.string().c_str()); return; }
@@ -521,6 +600,7 @@ static void write_checkpoint(const fs::path& path, const std::string& sig, RunSt
     bool ok = fwrite(CK_MAGIC, 1, 8, f) == 8 && ck_write_pod(f, ld) && ck_write_pod(f, n)
               && fwrite(sig.data(), 1, sig.size(), f) == sig.size() && ck_write_pod(f, R.omega)
               && save_run(f, R) && sim.save_state(f);
+    if (ok && gs) ok = save_gap(f, *gs);   // GAP: блок в конце (старые версии его не читают)
     ok = (fclose(f) == 0) && ok;
     if (!ok) { fprintf(stderr, "ВНИМАНИЕ: ошибка записи чекпойнта (диск полон?)\n"); return; }
     std::error_code ec;
@@ -890,6 +970,25 @@ static int real_main(int argc, char** argv) {
     printf("[init] модель=%s, возбуждение=%s, N=%d, dx=%.6g, dt=%.6g, ячеек феррита n_fer=%d, потоков=%d\n",
            cfg.s("ferrite_model").c_str(), cfg.s("excitation_mode").c_str(), sim->N, (double)sim->dx, dt, sim->n_fer, threads);
     printf("[mode] %s\n", sim->mode_info().c_str());   // MODE
+    // WAVE/GAP/PULSE
+    const bool gap_on = cfg.i("gap_diag") != 0;
+    const int tcorr = tensor_code(cfg);
+    const bool pulse_on = cfg.i("src_cycles") > 0;
+    const bool gap_any = gap_on || pulse_on;
+    if (sim->wf_custom)
+        printf("[wave] src_waveform=%s%s, src_norm=%s, scale=%.6g -> rms=%.6g, peak=%.6g, mean=%.2e, src_edge=%g\n",
+               cfg.s("src_waveform").c_str(), cfg.i("src_time_reverse") ? " (src_time_reverse=1)" : "",
+               cfg.s("src_norm").c_str(), (double)sim->wf_scale, (double)sim->wf_rms, (double)sim->wf_peak,
+               (double)sim->wf_mean, cfg.d("src_edge"));
+    if (gap_any) {
+        printf("[gap] узлы зазора iL=%d (x=%.8g), iR=%d (x=%.8g); ближайшие к -a/+a: %d, %d; точное тождество: %s\n",
+               sim->gap_iL, (double)sim->xA[sim->gap_iL], sim->gap_iR, (double)sim->xA[sim->gap_iR],
+               sim->iL_A, sim->iR_A, sim->gap_exact ? "да" : "НЕТ");
+        if (!sim->gap_exact)
+            printf("[gap] ВНИМАНИЕ: в зазоре есть невакуумные узлы (сигма, eps, источник) -> R_gap не обязан быть ~0\n");
+        if (tcorr == TC_USER)
+            printf("[gap] tensor_correction=user: хуки extra_stress_xx / extra_momentum_x -- заглушки (TODO), поправка = 0\n");
+    }
     if (fm == Preisach2D) {
         const double ng = sim->pr2d->n_grid, pairs = ng * ng;
         printf("[init] Preisach2D: n_grid=%d, пар=%.0f, алгоритм=%s\n", sim->pr2d->n_grid, pairs, cfg.s("pr2d_algo").c_str());
@@ -904,6 +1003,7 @@ static int real_main(int argc, char** argv) {
 
     const fs::path ck_path = out_dir / "checkpoint.bin";
     RunState R;
+    GapState gs;   // GAP/PULSE
     double omega_res = NaN;
     FILE* ckf = nullptr;
     if (resume && fs::exists(ck_path)) {
@@ -956,10 +1056,17 @@ static int real_main(int argc, char** argv) {
     const fs::path per_path = out_dir / "periods.csv";
     const fs::path ts_path = out_dir / (binary_ts ? "timeseries.bin" : "timeseries.csv");
     FILE* fper = nullptr; FILE* fts = nullptr;
+    const fs::path pul_path = out_dir / "pulses.csv";   // PULSE
+    FILE* fpul = nullptr;
     if (ckf) {
         const RunState planned = R;
         bool ok = load_run(ckf, R) && sim->load_state(ckf);
+        const bool gap_ck = ok && load_gap(ckf, gs);   // GAP: блок есть только в чекпойнтах новой версии
         fclose(ckf); ckf = nullptr;
+        if (ok && !gap_ck) {
+            gs = GapState();
+            if (gap_any) printf("[resume] GAP: чекпойнт без GAP-блока -> текущий период/окно/цикл диагностики = NaN\n");
+        }
         if (!ok || R.nsteps != planned.nsteps || R.spp != planned.spp || R.n_use != planned.n_use)
             throw std::runtime_error("чекпойнт не соответствует конфигурации/версии программы");
         std::error_code ec;
@@ -967,11 +1074,19 @@ static int real_main(int argc, char** argv) {
         if (ts_every > 0 && fs::exists(ts_path)) fs::resize_file(ts_path, R.ts_bytes, ec);
         fper = fopen(per_path.string().c_str(), "ab");
         if (ts_every > 0) fts = fopen(ts_path.string().c_str(), "ab");
+        if (pulse_on) {   // PULSE
+            const bool pex = gap_ck && fs::exists(pul_path);
+            if (pex) fs::resize_file(pul_path, gs.pul_bytes, ec);
+            fpul = fopen(pul_path.string().c_str(), pex ? "ab" : "wb");
+            if (fpul && !pex) fprintf(fpul, "%s\n", PUL_COLS);
+        }
         printf("[resume] продолжаю с шага %" PRId64 "/%" PRId64 " (период %.1f)\n", R.n_done, R.nsteps,
                (double)R.n_done / (double)R.spp);
     } else {
         fper = fopen(per_path.string().c_str(), "wb");
-        if (fper) fprintf(fper, "block,t_end,dTxx,P,P_src,Pdiss,P_num,Hn_min,Hn_max,W_field,cum_dTxx_over_P,cum_dTxx_over_Psrc\n");
+        if (fper) fprintf(fper, "block,t_end,dTxx,P,P_src,Pdiss,P_num,Hn_min,Hn_max,W_field,cum_dTxx_over_P,cum_dTxx_over_Psrc%s\n",
+                          gap_on ? GAP_COLS : "");   // GAP: доп. столбцы только при gap_diag=1
+        if (pulse_on) { fpul = fopen(pul_path.string().c_str(), "wb"); if (fpul) fprintf(fpul, "%s\n", PUL_COLS); }
         if (ts_every > 0) {
             fts = fopen(ts_path.string().c_str(), "wb");
             const char* cols = "t,dTxx,Hn,P,P_src,Pdiss,Pe,Pm_wall,Pmag,P_num,Mx,My,Mz,HzJA,MzJA,W_field";
@@ -979,6 +1094,7 @@ static int real_main(int argc, char** argv) {
             if (binary_ts) { FILE* f = fopen((out_dir / "ts_columns.txt").string().c_str(), "w"); if (f) { fprintf(f, "%s\n", cols); fclose(f); } }
         }
     }
+    if (pulse_on && !fpul) throw std::runtime_error("не открыть " + pul_path.string());
     if (!fper || (ts_every > 0 && !fts)) throw std::runtime_error("не удалось открыть выходные файлы в " + out_dir.string());
     // FIELDS: экспорт профилей (снимки и гармоники); состояние -- в checkpoint_fields.bin
     FieldsExport fx;
@@ -1006,6 +1122,16 @@ static int real_main(int argc, char** argv) {
     const int64_t ck_steps = std::max<int64_t>(1, std::max(1LL, cfg.i("checkpoint_every_periods")) * R.spp);
     const double ck_sec = cfg.d("checkpoint_every_sec");
     const bool loop_from_JA = (fm == Hybrid);
+    // PULSE: длина цикла в шагах (границы циклов -- от t = 0)
+    const long long src_cycles = cfg.i("src_cycles");
+    const int64_t cyc_steps = pulse_on
+        ? std::max<int64_t>(1, (int64_t)std::nearbyint((cfg.d("src_on_periods") + cfg.d("src_off_periods")) * R.T / R.dt)) : 0;
+    if (pulse_on)
+        printf("[pulse] цикл: накачка %g + пауза %g периодов = %" PRId64 " шагов, циклов накачки %lld; фронт %g периода;"
+               " всего циклов в прогоне %.2f -> pulses.csv\n",
+               cfg.d("src_on_periods"), cfg.d("src_off_periods"), cyc_steps, src_cycles, cfg.d("src_pulse_edge"),
+               (double)R.nsteps / (double)cyc_steps);
+    double last_gap[2] = {NaN, NaN};   // GAP: D_T и |R|/scale последнего периода
     const int64_t n_session0 = R.n_done;
     double last_ck = elapsed();
     const double t_loop0 = last_ck;
@@ -1018,7 +1144,61 @@ static int real_main(int argc, char** argv) {
     }
 
     for (int64_t n = R.n_done; n < R.nsteps; ++n) {
+        // GAP/PULSE: импульс поля в зазоре G^n (E^n, H^{n+1/2}) ДО шага -- на началах периода/окна/цикла
+        if (gap_any) {
+            const bool blk0 = gap_on && n >= R.record_start && R.b_count == 0;
+            const bool win0 = gap_on && n == R.win_start;
+            const bool cyc0 = pulse_on && (n % cyc_steps) == 0;
+            if (blk0 || win0 || cyc0) {
+                const long double g0 = sim->gap_momentum(), gx0 = sim->gap_extra_momentum(tcorr);
+                if (blk0) { gs.G_blk0 = g0; gs.Gx_blk0 = gx0; gs.blk_valid = 1; gs.b_DT = KahanL(); gs.b_DTc = KahanL(); gs.b_sc = KahanL(); }
+                if (win0) { gs.G_win0 = g0; gs.Gx_win0 = gx0; gs.win_valid = 1; gs.w_DT = KahanL(); gs.w_DTc = KahanL(); gs.w_sc = KahanL(); }
+                if (cyc0) {
+                    gs.G_cyc0 = g0; gs.Gx_cyc0 = gx0; gs.cyc_valid = 1;
+                    gs.c_imp = KahanL(); gs.c_imp_old = KahanL(); gs.c_impc = KahanL(); gs.c_sc = KahanL();
+                    gs.c_Esrc = KahanL(); gs.c_Ediss = KahanL(); gs.c_Enum = KahanL();
+                }
+            }
+        }
         const double P_step = (double)sim->step_once(R.omega, amp, ramp, R.T);
+        // GAP: поток импульса через границы зазора за этот шаг (точное дискретное T^Y, README §12.2)
+        long double gT = 0, gTc = 0, gS = 0;
+        if (gap_any) {
+            const long double TR = sim->gap_flux(sim->gap_iR), TL = sim->gap_flux(sim->gap_iL);
+            gT = TR - TL; gS = std::fabs(TR) + std::fabs(TL);
+            gTc = (tcorr == TC_NONE) ? gT
+                  : gT + sim->gap_extra_T(sim->gap_iR, +1, tcorr) - sim->gap_extra_T(sim->gap_iL, -1, tcorr);
+        }
+        if (pulse_on) {   // PULSE: интегралы по циклу накачка -> затухание
+            const long double dtl = sim->dt;
+            const long double dT_old = sim->Txx_at(sim->iR_A) - sim->Txx_at(sim->iL_A);
+            gs.c_imp.add(gT * dtl); gs.c_imp_old.add(dT_old * dtl); gs.c_impc.add(gTc * dtl); gs.c_sc.add(gS * dtl);
+            gs.c_Esrc.add((long double)P_step * dtl); gs.c_Ediss.add(sim->dissipated_power_density() * dtl);
+            gs.c_Enum.add(sim->p_num_residual * dtl);
+            if (((n + 1) % cyc_steps) == 0) {
+                const long double G1 = sim->gap_momentum(), Gx1 = sim->gap_extra_momentum(tcorr);
+                const bool v = gs.cyc_valid != 0;
+                const long double imp = gs.c_imp.s, dG = G1 - gs.G_cyc0, Rimp = imp + dG;   // тождество: imp = -dG
+                const long double impc = gs.c_impc.s, dGc = (G1 + Gx1) - (gs.G_cyc0 + gs.Gx_cyc0);
+                const long double Rrel = (gs.c_sc.s > 0) ? std::fabs(Rimp) / gs.c_sc.s : 0.0L;
+                const int src_on = (gs.cycles_done < (int64_t)src_cycles) ? 1 : 0;
+                if (v) {
+                    gs.cum_imp.add(imp); gs.cum_imp_old.add(gs.c_imp_old.s); gs.cum_dG.add(dG);
+                    gs.Rimp_rel_max = std::max(gs.Rimp_rel_max, Rrel);
+                    if (src_on) {
+                        gs.src_n++; gs.src_imp.add(imp); gs.src_imp_old.add(gs.c_imp_old.s); gs.src_dG.add(dG);
+                        gs.src_R.add(Rimp); gs.src_impc.add(impc); gs.src_Esrc.add(gs.c_Esrc.s); gs.src_Ediss.add(gs.c_Ediss.s);
+                    }
+                }
+                auto V = [&](long double x) { return v ? (double)x : NaN; };
+                const double nskj = (v && std::fabs(gs.c_Esrc.s) > 1e-300L) ? (double)(1e5L * imp / (C_LIGHT * gs.c_Esrc.s)) : NaN;
+                fprintf(fpul, "%" PRId64 ",%.10e,%d,%d,%.10e,%.10e,%.10e,%.10e,%.10e,%.10e,%.10e,%.10e,%.10e,%.10e,%.10e,%.10e,%.10e,%.10e,%.10e,%.10e\n",
+                        gs.cycles_done, (double)sim->t, src_on, v ? 1 : 0, V(imp), V(gs.c_imp_old.s), V(dG), V(Rimp), V(Rrel),
+                        V(impc), V(dGc), V(impc + dGc), V(gs.c_Esrc.s), V(gs.c_Ediss.s), V(gs.c_Enum.s),
+                        (double)sim->field_energy(), (double)G1, (double)gs.cum_imp.s, (double)gs.cum_imp_old.s, nskj);
+                gs.cycles_done++; gs.cyc_valid = 0;
+            }
+        }
         if (n >= R.record_start) {
             const int64_t r = n - R.record_start;
             const double P = (double)(P_step / sim->dt);   // как out_P в mendrive_run (с ошибкой 1/dt)
@@ -1032,20 +1212,36 @@ static int real_main(int argc, char** argv) {
                 R.w_dTxx.add(dTxx); R.w_P.add(P); R.w_Psrc.add(Psrc); R.w_Pdiss.add(Pdiss);
                 R.w_Pe.add((double)pe_l); R.w_Pm.add((double)pm_l); R.w_Pmag.add((double)pmag_l); R.w_Pnum.add(Pnum);
                 R.w_count++;
+                if (gap_on) { gs.w_DT.add(gT); gs.w_DTc.add(gTc); gs.w_sc.add(gS); }   // GAP
                 R.w_Hmin = std::min(R.w_Hmin, pv.Hn); R.w_Hmax = std::max(R.w_Hmax, pv.Hn);
             }
             // блок = период записи
             R.b_dTxx.add(dTxx); R.b_P.add(P); R.b_Psrc.add(Psrc); R.b_Pdiss.add(Pdiss); R.b_Pnum.add(Pnum);
             R.b_Hmin = std::min(R.b_Hmin, pv.Hn); R.b_Hmax = std::max(R.b_Hmax, pv.Hn);
+            if (gap_on) { gs.b_DT.add(gT); gs.b_DTc.add(gTc); gs.b_sc.add(gS); }   // GAP
             if (++R.b_count == R.spp) {
                 const double sp = (double)R.spp;
                 const double mF = R.b_dTxx.s / sp, mP = R.b_P.s / sp, mPs = R.b_Psrc.s / sp;
                 R.cum_F.add(mF); R.cum_P.add(mP); R.cum_Psrc.add(mPs);
                 const double rP = (std::fabs(R.cum_P.s) > 1e-30) ? R.cum_F.s / R.cum_P.s : NaN;
                 const double rPs = (std::fabs(R.cum_Psrc.s) > 1e-300) ? R.cum_F.s / R.cum_Psrc.s : NaN;
-                fprintf(fper, "%" PRId64 ",%.10e,%.10e,%.10e,%.10e,%.10e,%.10e,%.6e,%.6e,%.10e,%.10e,%.10e\n",
+                fprintf(fper, "%" PRId64 ",%.10e,%.10e,%.10e,%.10e,%.10e,%.10e,%.6e,%.6e,%.10e,%.10e,%.10e",
                         R.blocks_done, (double)sim->t, mF, mP, mPs, R.b_Pdiss.s / sp, R.b_Pnum.s / sp,
                         R.b_Hmin, R.b_Hmax, (double)sim->field_energy(), rP, rPs);
+                if (gap_on) {   // GAP: тождество за период: D_T = <T^Y(iR)-T^Y(iL)>, D_g = -[G]/tau, R = D_T - D_g
+                    const long double tau = (long double)R.spp * sim->dt;
+                    const long double G1 = sim->gap_momentum(), Gx1 = sim->gap_extra_momentum(tcorr);
+                    const bool v = gs.blk_valid != 0;
+                    const long double DT = gs.b_DT.s / sp, Dg = -(G1 - gs.G_blk0) / tau, Rg = DT - Dg;
+                    const long double sc = gs.b_sc.s / sp, Rrel = (sc > 0) ? std::fabs(Rg) / sc : 0.0L;
+                    const long double DTc = gs.b_DTc.s / sp, Dgc = -((G1 + Gx1) - (gs.G_blk0 + gs.Gx_blk0)) / tau;
+                    const double gv[9] = {(double)DT, (double)Dg, (double)Rg, (double)Rrel, (double)(mF - DT),
+                                          (double)DTc, (double)Dgc, (double)(DTc - Dgc), (double)G1};
+                    for (int q = 0; q < 9; ++q) fprintf(fper, ",%.10e", (v || q == 8) ? gv[q] : NaN);
+                    if (v) { gs.Rrel_max = std::max(gs.Rrel_max, Rrel); last_gap[0] = gv[0]; last_gap[1] = gv[3]; }
+                    gs.blk_valid = 0;
+                }
+                fputc('\n', fper);
                 last_blk[0] = mF; last_blk[1] = mPs; last_blk[2] = R.b_Pdiss.s / sp; last_blk[3] = R.b_Pnum.s / sp;
                 last_blk[4] = std::max(std::fabs(R.b_Hmin), std::fabs(R.b_Hmax));
                 R.blocks_done++;
@@ -1104,25 +1300,26 @@ static int real_main(int argc, char** argv) {
                    (double)R.n_done / R.spp, (double)R.nsteps / R.spp, 100.0 * R.n_done / R.nsteps,
                    fmt_dur(R.wall_prev + (el - last_ck)).c_str(), fmt_dur(eta).c_str(), rate,
                    last_blk[0], last_blk[1], last_blk[2], last_blk[3], last_blk[4], peak_rss_mb());
+            if (gap_on) printf("[gap] период: D_T=%.4e  |R|/scale=%.2e\n", last_gap[0], last_gap[1]);   // GAP
         }
         const bool boundary = (R.n_done % R.spp) == 0;
         if (g_stop || (boundary && (R.n_done % ck_steps == 0 || elapsed() - last_ck >= ck_sec))) {
             const double el = elapsed();
             R.wall_prev += el - last_ck; last_ck = el;
-            write_checkpoint(ck_path, sig, R, *sim, fper, fts);
+            write_checkpoint(ck_path, sig, R, *sim, fper, fts, &gs, fpul);
             fx.save();   // FIELDS
             if (g_stop) {
                 printf("[run] остановлено на шаге %" PRId64 ", чекпойнт записан. Продолжить: тот же запуск + --resume\n", R.n_done);
-                fclose(fper); if (fts) fclose(fts);
+                fclose(fper); if (fts) fclose(fts); if (fpul) fclose(fpul);
                 if (fx.fsnap) { fclose(fx.fsnap); fx.fsnap = nullptr; }
                 return 130;
             }
         }
     }
     { const double el = elapsed(); R.wall_prev += el - last_ck; last_ck = el; }
-    write_checkpoint(ck_path, sig, R, *sim, fper, fts);
+    write_checkpoint(ck_path, sig, R, *sim, fper, fts, &gs, fpul);
     fx.save();   // FIELDS
-    fclose(fper); if (fts) fclose(fts);
+    fclose(fper); if (fts) fclose(fts); if (fpul) fclose(fpul);
     fx.finish(*sim, out_dir);   // FIELDS: fields_harm_n*.csv
 
     // ---------- итоги (порт force_per_power / check_energy_balance / shoelace_area) ----------
@@ -1206,6 +1403,52 @@ static int real_main(int argc, char** argv) {
     both("force_per_power_code_src=%.10e\nforce_per_kW_src=%.10e\nrel_dif_src=%.10e\nrel_dif_src_plus_num=%.10e\n",
          fpp_code_src, fpkw_src, rel_src, rel_num);
     both("hysteresis_area=%.10e\n", hyst_area);
+    if (gap_on) {   // GAP: итоги тождества импульса в зазоре по окну усреднения (README §12.1--12.2, 12.5)
+        const long double wn = (long double)R.w_count;
+        const long double G_end = sim->gap_momentum(), Gx_end = sim->gap_extra_momentum(tcorr);
+        const bool v = gs.win_valid != 0 && R.w_count > 0;
+        const long double tau = wn * sim->dt;
+        const long double DT = v ? gs.w_DT.s / wn : (long double)NaN;
+        const long double Dg = v ? -(G_end - gs.G_win0) / tau : (long double)NaN;
+        const long double Rg = DT - Dg, sc = v ? gs.w_sc.s / wn : (long double)NaN;
+        const long double DTc = v ? gs.w_DTc.s / wn : (long double)NaN;
+        const long double Dgc = v ? -((G_end + Gx_end) - (gs.G_win0 + gs.Gx_win0)) / tau : (long double)NaN;
+        const double fkw_c = (std::fabs(Psrc_avg) > 1e-300) ? (double)(1e5L * dTxx_avg / (C_LIGHT * Psrc_avg)) : NaN;
+        const double fkw_DT = (std::fabs(Psrc_avg) > 1e-300) ? (double)(1e5L * DT / (C_LIGHT * Psrc_avg)) : NaN;
+        both("# GAP: тождество импульса в зазоре; D_T=<T^Y(a)-T^Y(-a)>, D_g=-(G(t_end)-G(t_win))/tau, R=D_T-D_g (README §12)\n");
+        both("gap_iL=%d\ngap_iR=%d\ngap_x_left=%.10g\ngap_x_right=%.10g\ngap_exact=%d\ngap_shifted=%d\ntensor_correction=%s\n",
+             sim->gap_iL, sim->gap_iR, (double)sim->xA[sim->gap_iL], (double)sim->xA[sim->gap_iR], (int)sim->gap_exact,
+             (int)(sim->gap_iL != sim->iL_A || sim->gap_iR != sim->iR_A), cfg.s("tensor_correction").c_str());
+        both("D_T_avg=%.10e\nD_g_avg=%.10e\nR_gap_avg=%.10e\nR_over_D_T=%.10e\nR_over_scale=%.10e\nR_rel_max_period=%.10e\n",
+             (double)DT, (double)Dg, (double)Rg, (double)(std::fabs(Rg) / std::fabs(DT)), (double)(std::fabs(Rg) / sc),
+             (double)gs.Rrel_max);
+        both("gap_flux_scale=%.10e\ndTxx_minus_D_T=%.10e\nG_gap_window_start=%.10e\nG_gap_end=%.10e\n",
+             (double)sc, (double)(dTxx_avg - DT), (double)(v ? gs.G_win0 : (long double)NaN), (double)G_end);
+        both("D_T_corr_avg=%.10e\nD_g_corr_avg=%.10e\nR_corr_avg=%.10e\n", (double)DTc, (double)Dgc, (double)(DTc - Dgc));
+        both("# Н/кВт = 1e5*F/(c*P_src), c=2.99792458e10 (не зависит от length_unit_cm, area_cm2; force_per_kW* выше верны лишь при time_unit_s=1/c)\n");
+        both("force_per_kW_src_c=%.10e\nD_T_force_per_kW_src_c=%.10e\n", fkw_c, fkw_DT);
+        printf("[main] GAP: D_T=%.4e D_g=%.4e R=%.3e |R|/|D_T|=%.2e |R|/scale=%.2e; dTxx(старый)-D_T=%.3e; Н/кВт(с c)=%.4e\n",
+               (double)DT, (double)Dg, (double)Rg, (double)(std::fabs(Rg) / std::fabs(DT)), (double)(std::fabs(Rg) / sc),
+               (double)(dTxx_avg - DT), fkw_c);
+    }
+    if (pulse_on) {   // PULSE: суммы толчков за цикл (средние по циклам с накачкой)
+        const long double nsrc = (long double)gs.src_n;
+        auto MM = [&](const KahanL& k) { return gs.src_n > 0 ? (double)(k.s / nsrc) : NaN; };
+        const double nskj = (gs.src_n > 0 && std::fabs(gs.src_Esrc.s) > 1e-300L)
+                            ? (double)(1e5L * gs.src_imp.s / (C_LIGHT * gs.src_Esrc.s)) : NaN;
+        const double nskj_old = (gs.src_n > 0 && std::fabs(gs.src_Esrc.s) > 1e-300L)
+                            ? (double)(1e5L * gs.src_imp_old.s / (C_LIGHT * gs.src_Esrc.s)) : NaN;
+        both("# PULSE: за цикл: impulse=int(T^Y(a)-T^Y(-a))dt, dG=G(конец)-G(начало), R=impulse+dG; *_old -- по Txx_at (README §12.4)\n");
+        both("pulse_cycle_steps=%lld\npulse_cycles_done=%lld\npulse_src_cycles_counted=%lld\n",
+             (long long)cyc_steps, (long long)gs.cycles_done, (long long)gs.src_n);
+        both("pulse_impulse_mean=%.10e\npulse_impulse_old_mean=%.10e\npulse_dG_mean=%.10e\npulse_R_mean=%.10e\npulse_R_rel_max=%.10e\n",
+             MM(gs.src_imp), MM(gs.src_imp_old), MM(gs.src_dG), MM(gs.src_R), (double)gs.Rimp_rel_max);
+        both("pulse_impulse_corr_mean=%.10e\npulse_E_src_mean=%.10e\npulse_E_diss_mean=%.10e\n",
+             MM(gs.src_impc), MM(gs.src_Esrc), MM(gs.src_Ediss));
+        both("pulse_impulse_total_all_cycles=%.10e\npulse_impulse_old_total_all_cycles=%.10e\npulse_dG_total_all_cycles=%.10e\n",
+             (double)gs.cum_imp.s, (double)gs.cum_imp_old.s, (double)gs.cum_dG.s);
+        both("pulse_N_s_per_kJ=%.10e\npulse_N_s_per_kJ_old=%.10e\n", nskj, nskj_old);
+    }
     both("wall_time_s=%.1f\npeak_rss_mb=%.1f\n", total_wall, peak_rss_mb());
     if (fsum) fclose(fsum);
     printf("[main] FORCE/POWER: %.4e (код.ед.), %.4e Н/кВт   [с P_src: %.4e, %.4e Н/кВт]\n", fpp_code, fpkw, fpp_code_src, fpkw_src);

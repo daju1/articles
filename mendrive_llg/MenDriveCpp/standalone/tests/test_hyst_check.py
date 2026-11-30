@@ -12,7 +12,7 @@ REPORT_hysteresis_check_2026-11-29.md). Без компилятора выпол
   5) FIX-HC n_steps: при period_sync число шагов = n*spp (без потери шага).
   6) ./mendrive preisach_solver=exact (N=40, n_hyst_pr=201, amp=5) против numpy: P_src_avg, Pdiss_H_dMdt до 1e-7,
      |P_num_residual| < 1e-12 * P_src.
-FIX-HC2 (Preisach2D, README §14.7):
+FIX-HC2 (Preisach2D, README §14.5):
   7а) построчная Python-копия PreisachEngine2D (count_up/first_dn/eval_rows/eval_bits/implicit_step и FIX-HC2
      exact_core/implicit_step_exact rows+bits) == векторная numpy-версия preisach_ref.Preisach2DFast (cpp и exact):
      состояния реле совпадают, |dH|, |dM| < 1e-12; exact: |F_res| < 1e-12, инвариант «префикс + одно дробное реле»,

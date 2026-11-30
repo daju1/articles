@@ -25,7 +25,7 @@
 //                энергосогласованный неявный шаг Preisach (preisach_solver=exact: частичное переключение реле
 //                на пороге, невязка F_res = 0) и защита от деления на 0 в секущей dM/dH. По умолчанию
 //                (preisach_solver=cpp) арифметика прежняя бит-в-бит.
-//   // FIX-HC2: -- то же для Preisach2D (rows и bits; README §14.7): preisach_solver=exact -- точный корень
+//   // FIX-HC2: -- то же для Preisach2D (rows и bits; README §14.5): preisach_solver=exact -- точный корень
 //                неявного уравнения по лестнице порогов alpha_ij/beta_ij с частичным переключением реле
 //                (одна дробная доля fr_i на строку сетки, память O(n_grid) на ячейку); защита от 0/0 в секущей
 //                (только там, где прежний код давал NaN). По умолчанию (cpp) арифметика прежняя бит-в-бит.
@@ -137,7 +137,7 @@ struct ModeOptions {
     long double dt_override = 0.0;    // > 0: шаг по времени задан явно (period_sync=1: dt = T/spp, T/dt -- целое)
     // FIX-HC: решатель неявного шага Preisach (1D): 0 = прежний (демпф. секущая, n_newton итераций, реле целиком);
     //         1 = exact (точный корень монотонной F(H), частичное переключение реле на пороге, README §14)
-    //         FIX-HC2: действует и на Preisach2D (rows и bits, README §14.7)
+    //         FIX-HC2: действует и на Preisach2D (rows и bits, README §14.5)
     int preisach_solver = 0;
 };
 

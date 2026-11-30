@@ -19,7 +19,7 @@ preisach_ref.py -- numpy-эталон ферритовой модели Preisach
   пробное M(H) = M_old +- 2w*count считается за O(log n) (searchsorted), пересчёт счётчиков -- только при фиксации.
 Дополнительно (FIX-HC; в C++ -- preisach_solver=exact, по умолчанию cpp): solver='exact' -- энергосогласованный неявный шаг с частичным
 переключением реле на пороге (корень монотонной F(H) находится точно; невязка F_res = 0 до округления).
-FIX-HC2 (2026-11-29, README §14.7): Preisach2D -- класс Preisach2DFast (векторно по ячейкам, rows-представление: одно целое K_i
+FIX-HC2 (2026-11-29, README §14.5): Preisach2D -- класс Preisach2DFast (векторно по ячейкам, rows-представление: одно целое K_i
 на строку сетки + дробная доля fr_i реле K_i), копия PreisachEngine2D::implicit_step (cpp) и implicit_step_exact (exact);
 PreisachSim(model='Preisach2D', n_grid=...).
 """

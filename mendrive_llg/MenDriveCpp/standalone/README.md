@@ -1082,3 +1082,60 @@ $F_{user,sum}=F_{user,dyn}$ (а $F^M_{sum}\to0$ точно), то есть эт�
 ./docker/run.sh bash hyst_compare.sh                           # N=80 и 160
 python3 hyst_run.py prX_A30_N80 N=80 amp=30 solver=exact n_periods=170 budget=250 && python3 hyst_analysis.py tmp_hyst/prX_A30_N80.npz
 ```
+
+### 14.5. Preisach2D: та же ошибка и `preisach_solver=exact` (`// FIX-HC2:`)
+
+Подробности и таблицы — `REPORT_hysteresis_check_2026-11-29.md`, §8. Копии файлов до изменений — `backup_before_p2d_exact/`.
+
+**Ошибка есть, и она та же.** `PreisachEngine2D::implicit_step` (`rows` и `bits`) — та же демпфированная секущая, реле сетки $(hc_i,hi_j)$ переключаются целиком. В $P_{num}$ две составляющие:
+* **недосходимость.** Демпфирование 0.5 уменьшает невязку вдвое за итерацию даже без переключений. Поэтому $F_{res}\approx2^{-n_{newton}}\,4\pi\sigma_m\Delta t\,H$ и $P_{num}\approx2^{-n_{newton}}(1+4\pi\sigma_m\Delta t)\,P_{\sigma_mH^2}$. При $n_{newton}=4$ (`examples/preisach2d_magnetic.cfg`) это почти весь $P_{num}$;
+* **скачок реле** (как в 1D): при $n_{newton}=20$ остаётся $P_{num}/P_{H\dot M}=0.83$–$0.94$.
+
+| прогон | $P_{src}$ | $P_{H\dot M}$ | $P_{num}$ | $P_{num}/P_{H\dot M}$ | $P_{num}/P_{src}$ |
+|---|---|---|---|---|---|
+| `log.txt`: C++, $N=160$, `n_grid`=201, $n_{newton}=4$, amp=1, 8000 периодов | 1.9373e-3 | 2.0174e-7 | 7.4131e-5 | 367 | 3.83 % |
+| то же, numpy-порт, 30 периодов | 1.9372e-3 | 2.0175e-7 | 7.4128e-5 | 367 | 3.83 % |
+| из них недосходимость $2^{-4}(1+4\pi\sigma_m\Delta t)P_{\sigma_mH^2}$ | | | 7.387e-5 | | |
+| numpy, $N=80$, `n_grid`=41, $n_{newton}=20$, amp=5 | 4.6292e-2 | 8.816e-5 | 7.488e-5 | 0.85 | 0.16 % |
+| numpy, $N=80$, `n_grid`=41, $n_{newton}=20$, amp=30 | 1.5874 | 0.2823 | 0.2329 | 0.83 | 14.7 % |
+
+При amp=30 решатель `cpp` даёт $F_{user,sum}/P_{src}$ на 21 % больше по модулю, чем `exact`. В конфигурации `log.txt` фиктивный источник завышает $P_{src}$ на 3 %.
+
+**Исправление.** Параметр `preisach_solver=exact` (тот же ключ, что в 1D, умолчание `cpp`) теперь действует и на Preisach2D, для `rows` и `bits`.
+* Состояние строки $i$ — целое $K_i$ и доля $f_i\in[0,1)$: $s_{ij}=+1$ при $j<K_i$, $s_{iK_i}=2f_i-1$, $s_{ij}=-1$ при $j>K_i$. Такая структура сохраняется, потому что $\alpha_{ij}=hi_j+hc_i$ и $\beta_{ij}=hi_j-hc_i$ монотонны по $j$.
+* Намагниченность: $M=\mathrm{scale}\sum_iw^{hc}_i\big(2(S_{K_i}+f_iw^{hi}_{K_i})-S_{tot}\big)$, где $S_k=\sum_{j<k}w^{hi}_j$.
+* Шаг: $F(H)=(1+4\pi\sigma_m\Delta t)H-b+4\pi\big(M(H)-M_{old}\big)=0$, $b=H_{old}-r$. $M(H)$ — лестница по порогам, $F$ монотонна.
+* Кандидаты — реле с порогом между $H_{old}$ и $b/(1+4\pi\sigma_m\Delta t)$; поиск за $O(n_{grid})$ (`count_up`/`first_dn`). Они обходятся по возрастанию $\alpha$ (подъём) или убыванию $\beta$ (спад), при равных порогах — по $i$.
+* Если корень на скачке, реле на пороге переключается частично: $f=-F^-/(8\pi w_{ij}d)$ при подъёме и $f=F^-/(8\pi w_{ij}u)$ при спаде. Здесь $F^-$ — значение $F$ на пороге до переключения, $d$ и $u$ — выключенная и включённая доли реле. Тогда $F=0$ до округления и $P_{num}=0$.
+* Стоимость: $O(n_{grid}+m\log m)$ на ячейку, $m$ — число переключаемых за шаг реле. Память — плюс $8\,n_{grid}$ байт на ячейку (`pr2d_fr`), то есть по-прежнему $O(n_{grid})$ для `rows`. Для `bits` то же состояние хранится битами плюс $f_i$.
+* Начальное состояние: реле с $\alpha\le0$ включены, как в 1D.
+* Чекпойнт: при `exact` после состояния реле записываются доли $f_i$. Подпись конфига содержит `preisach_solver=exact`, поэтому `cpp`- и `exact`-чекпойнты не смешиваются, а старые `cpp`-чекпойнты читаются как раньше.
+
+**`cpp` остаётся прежним бит-в-бит.** Относительно `backup_before_p2d_exact/` в `mendrive_core.cpp` нет удалённых строк, кроме оценки памяти `state_bytes`. Добавлены ветки `exact` и одна строка-защита: 0/0 в секущей → 0. Она срабатывает только там, где прежний код давал NaN и blow-up. Регрессию `make test` по Preisach2D numpy-порт повторяет до $5\cdot10^{-13}$ (`Pdiss`).
+
+**Проверки** — `tests/test_hyst_check.py`, пп. 7а–8:
+* (а) построчная Python-копия C++ (rows и bits, `cpp` и `exact`) совпадает с numpy: состояния реле одинаковы, $|\Delta H|\le8\cdot10^{-15}$, $|F_{res}|\le5\cdot10^{-15}$;
+* (б) в FDTD у `exact` $|P_{num}|/P_{src}\sim10^{-16}$, а $P_{src}=P_{diss}$ до $O(\Delta t)$;
+* (в) `cpp` по умолчанию прежний (см. выше);
+* после сборки — `./mendrive` против numpy.
+
+**Результат** (numpy, `exact`, $N=80$, окно 150 периодов, $s=+1$):
+
+| amp | `n_grid` | доля гист. | $F_{user,sum}/P_{src}$ | $\Delta F/P_{src}$ против экв. Linear | $\Delta F/(P_{src}\cdot$доля$)$ | $D_{const}$ |
+|---|---|---|---|---|---|---|
+| 5 | 21 / 41 / 81 | 0.29 / 0.19 / 0.18 % | $-4.05/-2.81/-2.86\cdot10^{-3}$ | $-1.80/-0.87/-0.95\cdot10^{-3}$ | $-0.62/-0.46/-0.53$ | $\le10^{-9}$ |
+| 30 | 21 / 41 / 81 | 16.19 / 16.18 / 16.18 % | $-0.11894/-0.11903/-0.11911$ | $+3.036/+3.004/+3.002\cdot10^{-2}$ | $0.188/0.186/0.186$ | $\le5\cdot10^{-8}$ |
+
+Сходимость по `n_grid`: при amp=30 — 0.1 % ($21\to41\to81$), при amp=5 — с `n_grid`=41. Картина та же, что у одномерного Preisach `exact` (amp=30: $-0.1209$, $+2.93\cdot10^{-2}$, 0.183; amp=5: $-3.5\cdot10^{-3}$, $-0.99\cdot10^{-3}$, $-0.48$).
+* Разность с эквивалентным Linear **меняет знак** между amp=5 и amp=30 и совпадает по знаку с $\chi''$-частью $f_{dyn}$.
+* $F_{user,sum}=F_{user,dyn}$, а $D_{const}\to0$.
+
+Критерий кандидата (§13.6) не выполнен: монотонной зависимости «тяга ∝ гистерезис» нет.
+
+```bash
+./docker/run.sh make && ./docker/run.sh make test-hc && ./docker/run.sh make test   # пп. 7а-8 test_hyst_check + прежние тесты
+./docker/run.sh env QUICK=1 bash hyst2d_test.sh                                     # N=80, 300 периодов, n_grid 21/41, exact
+./docker/run.sh env QUICK=1 SOLVERS="cpp exact" bash hyst2d_test.sh                 # сравнение решателей
+./docker/run.sh bash hyst2d_test.sh                                                 # полный: N=160, 3000 периодов, n_grid 41/81
+python3 hyst_run.py p2X_A30_N80_g41 model=Preisach2D n_grid=41 N=80 amp=30 solver=exact n_periods=170 && python3 hyst_analysis.py tmp_hyst/p2X_A30_N80_g41.npz
+```

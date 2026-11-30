@@ -8,7 +8,7 @@
 #   make test-fields-> только новые моды (MODE) и экспорт полей (FIELDS): tests/test_fields_linear.py
 #   make test-gap   -> GAP/WAVE/PULSE: тождество импульса в зазоре, формы сигнала (tests/test_gap_identity.py)
 #   make test-uf    -> USERFORCE/SYNC/FIT: сила (32.1*), баланс Минковского, алиасинг, фит (tests/test_user_force.py)
-#   make test-hc    -> FIX-HC: numpy-эталон Preisach и preisach_solver=exact (tests/test_hyst_check.py, README §14)
+#   make test-hc    -> FIX-HC/FIX-HC2: numpy-эталон Preisach и Preisach2D, preisach_solver=exact (tests/test_hyst_check.py, README §14)
 #   make smoke      -> smoke-тест Preisach2D, замер памяти, проверка --resume
 #   make plot       -> прогон с экспортом полей + графики (CFG=..., OUT=..., ARGS="key=val ...")
 #   make plot-linear-> линейный эталон TE + сравнение с точным решением
